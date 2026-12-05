@@ -1,4 +1,5 @@
-//! blip-net: deterministic lockstep for two devices playing one game.
+//! blip-net: deterministic lockstep for two devices running the same steps (a game, a simulation, anything that must
+//! stay identical on both).
 //!
 //! Each device runs the whole game. Every tick it samples its own player's input, sends it to the other device, and
 //! applies both players' inputs [`DELAY`] ticks later, so both simulations see the same inputs on the same tick and

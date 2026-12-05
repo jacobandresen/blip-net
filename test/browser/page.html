@@ -3,22 +3,29 @@
 <title>blip-net test device</title>
 <script src="../../dist/blip-net.js"></script>
 <script>
-// One device in the tests: ?seat=1|2, &code=, &build=, &game=. The test begins the beep (signal.begin()).
+// One device in the tests. ?seat=1|2, &code=, &build=, &game= (any: listen for every game), &follow=<to> (pair from a
+// ticket), &hand=1 (answer an offer another page heard: sessionStorage 'test-hand'), &auto=1 (start without a tap).
 var q = new URLSearchParams(location.search), seat = Number(q.get('seat')), code = q.get('code') || null;
+var game = q.get('game') === 'any' ? null : q.get('game') || 'demo';
 var ticket = q.get('follow') ? BlipNet.follow.take(q.get('follow')) : null;
-if (ticket) { seat = ticket.seat; code = ticket.code; }
-window.__statuses = []; window.__sounds = []; window.__got = []; window.__tickets = [];
+if (ticket) { seat = ticket.seat; code = ticket.code; game = ticket.to; }
+window.__statuses = []; window.__sounds = []; window.__got = []; window.__tickets = []; window.__others = []; window.__codes = [];
+window.__sending = true;
 var match = null;
-var signal = BlipNet.BeepSignal(seat, q.get('game') || 'demo', code, function (c) { match.code = c; });
+var signal = BlipNet.BeepSignal(seat, game, code, function (c) { __codes.push(c); match.code = c; },
+  function (r, bytes) { __others.push({ game: r.game, code: r.code, bytes: Array.from(bytes) }); });
 signal.onState = function (s) { __sounds.push(s); };
-match = BlipNet.Match({ seat: seat, game: q.get('game') || 'demo', code: code, build: q.get('build') || 'b1', signal: signal,
-  onStatus: function (s) { __statuses.push(s); },
+var handed = q.get('hand') && sessionStorage.getItem('test-hand');
+if (handed) { signal.hand(Uint8Array.from(JSON.parse(handed))); sessionStorage.removeItem('test-hand'); }
+match = BlipNet.Match({ seat: seat, game: game || 'demo', code: code, build: q.get('build') || 'b1', signal: signal,
+  onStatus: function (s, d) { __statuses.push(s); var pc = match && match.debug.pc(); if (pc && pc.remoteDescription) window.__lastRemote = pc.remoteDescription.sdp; },
   onGo: function (t) { __tickets.push(t); BlipNet.follow.save(t); } });
 window.addEventListener('pagehide', function () { match.close(); });
 window.__match = match; window.__signal = signal; window.__ticket = ticket;
 var n = 0;
 setInterval(function () {
-  if (match.status === 'playing') match.send(Uint8Array.of(seat, n++ & 255));
+  if (match.status === 'playing' || match.status === 'waiting') { if (__sending) match.send(Uint8Array.of(seat, n++ & 255)); }
   for (var p; (p = match.recv());) __got.push(Array.from(p));
 }, 40);
+if (q.get('auto')) signal.auto();
 </script>

@@ -261,3 +261,57 @@ test('random bytes never break the reader of a compact description, and almost n
   }
   assert.equal(passed, 0);
 });
+
+test('an IPv6-only offer packs into one beep and comes back with every address, port and its type', () => {
+  const sdp = ['v=0', 'o=- 1 2 IN IP6 ::1', 's=-', 't=0 0', 'a=group:BUNDLE 0', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP6 ::',
+    'a=ice-ufrag:abcd', 'a=ice-pwd:' + 'p'.repeat(24),
+    'a=fingerprint:sha-256 ' + Array.from({ length: 32 }, (_, i) => (i * 7 % 256).toString(16).padStart(2, '0').toUpperCase()).join(':'),
+    'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000',
+    'a=candidate:1 1 udp 2122262783 2001:db8:1:2::10 50000 typ host generation 0',
+    'a=candidate:2 1 udp 2122262783 2001:db8:1:2:aaaa:bbbb:cccc:dddd 50001 typ host generation 0',
+    'a=candidate:3 1 udp 2122262783 fd00:1:2:3::5 50002 typ host generation 0',
+    'a=candidate:4 1 udp 2122262783 2001:db8:ffff:ffff:ffff:ffff:ffff:fffe 65535 typ host generation 0', ''].join('\r\n');
+  const bytes = beep.compact(sdp, 'offer', 'ACDE', 'warlock', 4242);
+  assert.ok(bytes && bytes.length <= beep.MAX_DATA, 'fits: ' + (bytes && bytes.length));
+  assert.ok(beep.seconds(bytes.length) < 5, 'still a short beep: ' + beep.seconds(bytes.length).toFixed(1) + ' s');
+  const back = beep.expand(bytes);
+  const cands = back.sdp.match(/^a=candidate:.+$/gm).map((l) => l.split(' ').slice(4, 6).join(' '));
+  const norm = (a) => a.split(' ')[0].toLowerCase().replace(/(^|:)0+(?=[0-9a-f])/g, '$1');
+  assert.equal(cands.length, 4);
+  // One per network first: the second address on 2001:db8:1:2::/64 comes after the other networks'.
+  assert.deepEqual(cands.map((c) => c.split(' ')[1]), ['50000', '50002', '65535', '50001']);
+  const byPort = { 50000: '2001:db8:1:2::10', 50001: '2001:db8:1:2:aaaa:bbbb:cccc:dddd', 50002: 'fd00:1:2:3::5', 65535: '2001:db8:ffff:ffff:ffff:ffff:ffff:fffe' };
+  for (const c of cands) {
+    const [got, port] = c.split(' '), want = byPort[port];
+    // However the address is written back, it is the same 128 bits.
+    const bits = (a) => { const h = a.split('::'), l = h[0] ? h[0].split(':') : [], r = h[1] ? h[1].split(':') : []; return [...l, ...Array(8 - l.length - r.length).fill('0'), ...r].map((g) => parseInt(g || '0', 16)); };
+    assert.deepEqual(bits(got), bits(want), got + ' is ' + want);
+  }
+  assert.equal(back.game, 'warlock');
+  // The rebuilt description still says how to reach the device over IPv6 (no IPv4 c= line forced on it).
+  assert.match(back.sdp, /a=ice-ufrag:abcd/);
+});
+
+test('a device on several networks beeps one address per network, the useless ones never and mobile data last', () => {
+  const head = ['v=0', 'a=ice-ufrag:abcd', 'a=ice-pwd:' + 'p'.repeat(24),
+    'a=fingerprint:sha-256 ' + Array.from({ length: 32 }, () => 'AB').join(':'), 'a=setup:actpass'];
+  const cand = (i, ip, port) => `a=candidate:${i} 1 udp 2122262783 ${ip} ${port} typ host generation 0`;
+  const back = (lines) => beep.expand(beep.compact(head.concat(lines, ['']).join('\r\n'), 'offer', 'ACDE', 'kubo', 7)).sdp
+    .match(/^a=candidate:.+$/gm).map((l) => l.split(' ')[4]);
+  // A laptop: two virtual bridges, mobile data through a phone, a VPN, link-local and loopback, and then its Wi-Fi.
+  const laptop = back([cand(1, '100.64.3.2', 5001), cand(2, '127.0.0.1', 5002), cand(3, '169.254.9.9', 5003), cand(4, 'fe80::1', 5004),
+    cand(5, '172.17.0.1', 5005), cand(6, '172.17.0.1', 5006), cand(7, '172.18.0.1', 5007), cand(8, '100.100.1.1', 5008), cand(9, '192.168.0.63', 5009)]);
+  assert.ok(laptop.includes('192.168.0.63'), 'the Wi-Fi is beeped: ' + laptop);
+  assert.deepEqual(laptop.filter((a) => /^(127\.|169\.254|fe80)/.test(a)), [], 'nothing that reaches no other device');
+  assert.equal(laptop.filter((a) => a === '172.17.0.1').length, 1, 'one address per network first');
+  assert.ok(!laptop.includes('100.100.1.1') || laptop.indexOf('100.100.1.1') > laptop.indexOf('192.168.0.63'), 'mobile data after the Wi-Fi');
+  // A phone on Wi-Fi and mobile data: both, Wi-Fi first whichever the phone named first.
+  assert.deepEqual(back([cand(1, '100.72.1.9', 6001), cand(2, '192.168.1.40', 6002)]), ['192.168.1.40', '100.72.1.9']);
+  // A phone on Wi-Fi (IPv4 and IPv6) and mobile data (IPv6): all three networks.
+  const v6 = back([cand(1, '2a00:1:2:3::5', 7001), cand(2, '192.168.1.40', 7002), cand(3, '2a00:1:2:3::6', 7003), cand(4, '2a02:9:9:9::1', 7004)]);
+  assert.equal(v6.length, 4);
+  const short = (a) => a.includes(':') ? a.split(':').slice(0, 2).map((g) => parseInt(g, 16).toString(16)).join(':') : a;
+  assert.deepEqual(v6.slice(0, 3).map(short), ['2a00:1', '192.168.1.40', '2a02:9'], 'one per network first: ' + v6);
+  // Only useless addresses: nothing to beep, so nothing is.
+  assert.deepEqual(beep.expand(beep.compact(head.concat([cand(1, '127.0.0.1', 1), cand(2, 'fe80::2', 2)], ['']).join('\r\n'), 'offer', 'ACDE', 'kubo', 7)).sdp.match(/^a=candidate:/gm), null);
+});

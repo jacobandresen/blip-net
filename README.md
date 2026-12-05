@@ -1,23 +1,27 @@
 # blip-net
 
-Two devices, one game, no server. Hold two phones close: they pair by a short sound, the **blip-beep**, then play
-over the Wi-Fi they share, kept in step by deterministic lockstep.
+Two devices, no server. Hold two phones close: they pair by a short sound, the **blip-beep**, then talk straight to
+each other over the Wi-Fi they share. A two-player game, a shared drawing, a quiz between a phone and a tablet, a
+remote control, a file passed across the table: anything two nearby devices do together, with no account, no
+internet and nothing in between. For games there is deterministic lockstep too.
 
 - **The blip-beep** (`src/beep.js`, `window.BlipBeep`): a modem in the air. Six tones at once, Reed-Solomon mended,
   about three seconds for a WebRTC offer packed into ~90 bytes. Heard through noise, tinny speakers, echoes and
   clocks apart.
 - **The link** (`src/net.js`, `window.BlipNet`): the host beeps its offer, the guest beeps its answer, and a WebRTC
   data channel opens between them on the local network (host candidates only: no STUN, no TURN, no signalling
-  server, no internet). A `Match` carries the game's packets and tells its status: looking, connecting, playing,
+  server, no internet). A `Match` carries the app's packets both ways and tells its status: looking, connecting, playing,
   waiting, redialing (a dropped link is mended by beep), moving, and the ends (left, blocked, unheard, mismatch,
   busy, desync).
-- **Going on together**: `match.go(to)` takes the other player along to the next page (another game, a menu). Both
+- **Going on together**: `match.go(to)` takes the other device along to the next page (another game, a menu, the next
+  step of anything). Both
   leave without a goodbye and meet again there by beep, in the same seats, with a fresh table code.
-- **Lockstep** (`rust/`, the `blip-net` crate): each device runs the whole game; inputs are exchanged and applied
+- **Lockstep** (`rust/`, the `blip-net` crate), for games and simulations: each device runs the whole game; inputs are exchanged and applied
   a few ticks later on both, checksums compared every second. No clock, no sockets, no game: the arithmetic and
   the wire format, plus the five calls a WebAssembly game makes into the page.
 
-It knows nothing of any particular game or site.
+It knows nothing of any particular app or site. `app` (a short lowercase word) names what is being paired, so two
+apps beeping in one room never pair with each other.
 
 ## Use
 
@@ -27,17 +31,17 @@ It knows nothing of any particular game or site.
   const seat = 1;                                   // 1 the host (beeps first), 2 the guest (listens first)
   const code = seat === 1 ? BlipNet.tableCode(BlipNet.cryptoRandom) : null;
   let match;
-  const signal = BlipNet.BeepSignal(seat, 'mygame', code, (heard) => { match.code = heard; });
-  match = BlipNet.Match({ seat, game: 'mygame', code, build: 'v1', signal,
+  const signal = BlipNet.BeepSignal(seat, 'myapp', code, (heard) => { match.code = heard; });
+  match = BlipNet.Match({ seat, app: 'myapp', code, build: 'v1', signal,
     onStatus: (s) => console.log(s),                // "playing" once linked
     onGo: (ticket) => { BlipNet.follow.save(ticket); location.href = ticket.to + '.html'; } });
   button.onclick = () => signal.begin();            // sound and the microphone need a tap
-  // match.send(bytes), match.recv() -> bytes | null, match.seed (the same on both), match.go('level2')
-  // On the next page: const ticket = BlipNet.follow.take('level2') gives the seat and the code to pair with.
+  // match.send(bytes), match.recv() -> bytes | null, match.seed (the same on both), match.go('page2')
+  // On the next page: const ticket = BlipNet.follow.take('page2') gives the seat and the code to pair with.
 </script>
 ```
 
-A WebAssembly game links the crate and lets the page answer its calls:
+A WebAssembly game (or anything that runs the same steps on both devices) links the crate and lets the page answer its calls:
 `BlipNet.plug(importObject.env, () => match, () => memory)`.
 
 ```toml

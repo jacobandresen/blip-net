@@ -2,7 +2,7 @@
 
 Keep it small and plain. `src/beep.js` is the modem, `src/net.js` the pairing and the link, `rust/` the lockstep
 crate; `dist/blip-net.js` is built from `src/` (`npm run build`, committed). blip-net knows nothing of the pages
-or games that use it: no game names, no page styles, no globals of theirs. Its contract is `window.BlipBeep`,
+or apps that use it (games are one kind): no app names, no page styles, no globals of theirs. Its contract is `window.BlipBeep`,
 `window.BlipNet` (`BeepSignal`, `Match`, `plug`, `follow`, …), the crate's public items, and the wire formats:
 the beep's compact description, the control channel's JSON (`hi`, `beat`, `bye`, `nope`, `go`), the lockstep
 packets and the record lines. A change to any of them is a new major version.

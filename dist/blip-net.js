@@ -304,22 +304,35 @@ function compact(sdp, kind, code, game, re) {
   hex.forEach(function (h) { out.push(parseInt(h, 16)); });
   out.push(setup);
   str(game);
-  var cands = [];
-  (sdp.match(/^a=candidate:.+$/gm) || []).forEach(function (c) {
+  // A device on several networks (Wi-Fi and mobile data, a VPN, a laptop's virtual bridges) has more addresses than a beep
+  // carries: one per network first, so the network both devices share is among them; never loopback, link-local or
+  // self-assigned ones, which reach no other device; carrier-grade NAT (100.64/10: mobile data, some VPNs) last.
+  var found = [];
+  (sdp.match(/^a=candidate:.+$/gm) || []).forEach(function (c, order) {
     var w = c.split(' ');
-    if (w[2].toLowerCase() !== 'udp' || w[7] !== 'host' || cands.length >= MAX_CANDIDATES) return;
-    var addr = w[4], port = Number(w[5]), bytes = null, type;
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) { type = 0; bytes = addr.split('.').map(Number); }
-    else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.local$/i.test(addr)) {
+    if (w.length < 8 || w[2].toLowerCase() !== 'udp' || w[7] !== 'host') return;
+    var addr = w[4], port = Number(w[5]), bytes = null, type, net = addr, rank = 0;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) {
+      type = 0; bytes = addr.split('.').map(Number);
+      if (bytes.some(function (b) { return b > 255; }) || bytes[0] === 127 || bytes[0] === 0 || (bytes[0] === 169 && bytes[1] === 254)) return;
+      if (bytes[0] === 100 && bytes[1] >= 64 && bytes[1] < 128) rank = 1;
+      net = bytes.slice(0, 3).join('.');
+    } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.local$/i.test(addr)) {
       type = 1; bytes = addr.slice(0, 36).replace(/-/g, '').match(/../g).map(function (h) { return parseInt(h, 16); });
     } else if (addr.indexOf(':') >= 0) {
       var v6 = expand6(addr);
       if (!v6) return;
+      if (v6.every(function (b, i) { return i < 15 ? b === 0 : b <= 1; }) || (v6[0] === 0xfe && (v6[1] & 0xc0) === 0x80)) return;
       type = 2; bytes = v6;
+      net = v6.slice(0, 8).join('.');
     }
     if (!bytes || !(port > 0 && port < 65536)) return;
-    cands.push([type].concat(bytes, [port >> 8, port & 255]));
+    found.push({ rank: rank, order: order, net: net, bytes: [type].concat(bytes, [port >> 8, port & 255]) });
   });
+  found.sort(function (a, b) { return a.rank - b.rank || a.order - b.order; });
+  var seen = {}, first = [], again = [];
+  found.forEach(function (f) { (seen[f.net] ? again : first).push(f); seen[f.net] = true; });
+  var cands = first.concat(again).slice(0, MAX_CANDIDATES).map(function (f) { return f.bytes; });
   out.push(cands.length);
   cands.forEach(function (c) { out.push.apply(out, c); });
   return Uint8Array.from(out);
@@ -386,11 +399,11 @@ root.BlipBeep = {
 
 /* blip-net (MIT): github.com/jacobandresen/blip-net
  *
- * Two devices, one game, no server: pairing by sound and the link between them.
+ * Two devices, no server: pairing by sound and the link between them, for a game or any app two devices share.
  *
  * The devices pair by the blip-beep (BlipBeep, beep.js): the host beeps its WebRTC offer, the guest beeps its
  * answer, and play goes straight between the two over the local network (host candidates only; no STUN, no TURN).
- * A match (Match) carries a game's packets both ways and tells its status; the game keeps itself in step with the
+ * A match (Match) carries the app's packets both ways and tells its status. A game can keep itself in step with the
  * lockstep crate (rust/), whose calls into the page plug() provides.
  *
  * window.BlipNet: tableCode, validCode, seedFor, wifiCheck, BeepSignal, Match, plug, ENDS, T. Tests shorten the
@@ -432,14 +445,15 @@ var T = Object.assign({
   quiet: 2500,        // no play from the peer: it is waiting (a hidden tab, a stall)
   gone: 12000,        // no word at all from the peer, on top of giveUp (mending by sound takes beeps): it has left
   redial: 4000,       // a dropped connection gets this long to come back by itself before it is beeped again
-  beat: 1000,         // the heartbeat that shows a device is still there while its game waits
+  beat: 1000,         // the heartbeat that shows a device is still there while its app waits
   leave: 8000,        // an ended match's card stays up this long before the page goes back
   beepFor: 120000,    // a host beeps this long for a guest, then waits for a tap
   heard: 20000,       // an offer heard on another page is still answered this long after
   tries: 3,           // links that fail after an answer is heard before the network is named
   unheard: 40000,     // a guest whose answer brings no link and no offer again for this long says so (two beep cycles)
   answerAfter: 2500,  // a guest answers within this, at random: two listeners rarely answer over each other
-  hint: 20000         // a listener that has heard nothing this long is told what the other device should do
+  hint: 20000,        // a listener that has heard nothing this long is told what the other device should do
+  reach: 7000         // the handshake's own checks unanswered this long: the network keeps the devices apart
 }, root.blipNetTimes || {});
 
 // ---- The Wi-Fi check ----
@@ -471,15 +485,15 @@ function wifiCheck() {
 // ---- The blip-beep: the offer and the answer as sound (blip_beep.js) ----
 //
 // Turn by turn: the host beeps its offer, then keeps quiet long enough for an answer; the guest answers each offer it
-// hears. Each device hears its own beeps too, and passes over its own kind. `game` null listens for any game (the
-// lobby); an offer for another game goes to onOther.
+// hears. Each device hears its own beeps too, and passes over its own kind. `game` names the app (the wire still says
+// "game"); null listens for any app (a lobby), and an offer for another app goes to onOther.
 
 var HANDOFF = 'blip-beep-heard';
 function BeepSignal(seat, game, code, onCode, onOther) {
   var host = seat === 1, beep = root.BlipBeep, deliver = null, early = [];
   var ctx = null, stream = null, node = null, source = null, listener = null, analyser = null, closed = false;
   var mine = null, mineRe = 0, timer = null, answerTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
-  var yielded = false, otherHostAt = 0;
+  var yielded = false, otherHostAt = 0, tooLong = false;
   function tell(s) { if (s !== state) { state = s; onState(s); } }
   function scope() {
     if (!analyser && ctx) { analyser = ctx.createAnalyser(); analyser.fftSize = 1024; }
@@ -529,7 +543,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     if (host && r.kind === 'offer') {
       if (state === 'beeping' && r.code !== code) {
         yieldAir();
-        // Both devices beeping the same game: neither listens, so neither pairs. Told for a while (redrawn after).
+        // Both devices beeping for the same app: neither listens, so neither pairs. Told for a while (redrawn after).
         if (r.game === game) { otherHostAt = Date.now(); onState(state); setTimeout(function () { onState(state); }, T.hint); }
       }
       return;
@@ -591,6 +605,8 @@ function BeepSignal(seat, game, code, onCode, onOther) {
   }
   function begin() {
     if (closed || state === 'beeping' || state === 'listening' || state === 'heard' || state === 'checking') return;
+    // This device's address does not fit in a beep: no tap changes that.
+    if (tooLong) return tell('toolong');
     var AC = root.AudioContext || root.webkitAudioContext;
     if (!AC || !beep) return tell('nomic');
     if (!ctx) { ctx = new AC(); watch(); }
@@ -599,6 +615,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     wifiCheck().then(function (addresses) {
       if (closed) return Promise.reject(null);
       if (!addresses) { tell('nonet'); return Promise.reject(null); }
+      if (tooLong) { tell('toolong'); return Promise.reject(null); }
       since = Date.now();
       tell(host ? 'beeping' : 'listening');
       return stream ? null : listen();
@@ -617,7 +634,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     get analyser() { return analyser; },
     get ctx() { return ctx; },
     start: function (onMessage) { deliver = onMessage; early.splice(0).forEach(onMessage); },
-    // An offer heard on another page (the lobby, another game's page): answered as soon as sound may play.
+    // An offer heard on another page (a lobby, another app's page): answered as soon as sound may play.
     hand: function (bytes) { if (!host) pending = bytes; },
     // From a tap: sound needs one to start, and the microphone may ask.
     begin: begin,
@@ -634,7 +651,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     send: function (msg) {
       if (closed || (msg.t !== 'offer' && msg.t !== 'answer')) return;
       var bytes = beep.compact(msg.sdp, msg.t, code || '', game || '', msg.re);
-      if (!bytes || bytes.length > beep.MAX_DATA) return tell('toolong');
+      if (!bytes || bytes.length > beep.MAX_DATA) { tooLong = true; quiet(); return tell('toolong'); }
       mine = bytes; mineRe = msg.re;
       if (!host) {
         clearTimeout(answerTimer);
@@ -674,14 +691,41 @@ var MAX_PACKET = 512, MAX_INBOX = 512, MAX_SDP = 12000, MAX_CTL = 2048;
 // is already in a match with another page), desync.
 var ENDS = { left: 1, blocked: 1, unheard: 1, mismatch: 1, busy: 1, desync: 1 };
 
-/** A match between this device (opts.seat: 1 the host, 2 the guest) and the other, for opts.game, on the beeps of
+// Two devices' host addresses on one network (IPv4: one /24, a home or hotspot network, an iPhone hotspot's /28 inside
+// one; IPv6: one /64, link-local fe80:: aside, which every device has) are one network that keeps them apart; none in
+// common, two networks. Names hidden behind mDNS count as one network: nothing to tell.
+function networks(sdp) {
+  var out = [];
+  ((sdp || '').match(/^a=candidate:\S+ \d+ udp \d+ \S+ \d+ typ host/gim) || []).forEach(function (l) {
+    var addr = l.split(' ')[4];
+    var v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(addr);
+    if (v4) return out.push(v4[1]);
+    if (addr.indexOf(':') < 0 || /^fe[89ab]/i.test(addr)) return;
+    out.push(expand6(addr).slice(0, 4).join(':'));
+  });
+  return out;
+}
+// An IPv6 address as its eight groups, :: filled in.
+function expand6(a) {
+  var halves = a.toLowerCase().split('::'), head = halves[0] ? halves[0].split(':') : [], tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+  var groups = head.concat(new Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), tail);
+  return groups.map(function (g) { return (parseInt(g, 16) || 0).toString(16); });
+}
+function apartWhy(mine, theirs) {
+  var a = networks(mine), b = networks(theirs);
+  if (!a.length || !b.length) return 'apart';
+  return a.some(function (x) { return b.indexOf(x) >= 0; }) ? 'apart' : 'networks';
+}
+
+/** A match between this device (opts.seat: 1 the host, 2 the guest) and the other, for opts.app (a short lowercase
+ * word naming what is paired; opts.game is the same), on the beeps of
  * opts.signal (a BeepSignal). opts.code: the table's code (the host's own; a guest without one takes the offer's);
  * opts.build: what both must agree on; opts.onStatus(status, detail). */
 function Match(opts) {
-  var host = opts.seat === 1, me = randomId(), game = opts.game, build = null, code = opts.code, signal = opts.signal;
+  var host = opts.seat === 1, me = randomId(), game = opts.app || opts.game, build = null, code = opts.code, signal = opts.signal;
   var pc = null, ctl = null, play = null, everPlayed = false, status = '', ended = false, peerSession = null;
   var inbox = [], heardAt = 0, playedAt = 0, dialAt = 0, mendAt = 0, refused = 0, fails = 0;
-  var redialTimer = null, beat = null, greeted = false, moving = null;
+  var redialTimer = null, beat = null, greeted = false, moving = null, theirSdp = '', mySdp = '', why = null, probing = false;
   var offerId = 0, lastOffer = null, lastAnswer = null, lastRe = 0;
   var onStatus = opts.onStatus || function () {}, onGo = opts.onGo || function () {};
 
@@ -717,6 +761,7 @@ function Match(opts) {
       lastOffer = msg.key;
       lastRe = msg.re;
       lastAnswer = null;
+      theirSdp = msg.sdp;
       answer(msg.sdp, msg.re);
     } else if (!host && msg.t === 'rival') {
       if (linked() || !lastOffer || msg.re !== lastRe) return;
@@ -728,6 +773,7 @@ function Match(opts) {
     } else if (host && msg.t === 'answer') {
       if (msg.re !== offerId || !pc || pc.signalingState !== 'have-local-offer') return;
       dialAt = Date.now();
+      theirSdp = msg.sdp;
       if (!everPlayed) set('connecting');
       pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(function () { redial(); });
     }
@@ -780,7 +826,7 @@ function Match(opts) {
     dialAt = 0;   // the clock starts when the answer is heard: until then the host is waiting for its guest
     c.createOffer().then(function (o) { return c.setLocalDescription(o); })
       .then(function () { return gathered(c); })
-      .then(function () { if (pc === c && !ended) signal.send({ t: 'offer', sdp: mangle(c.localDescription.sdp), re: id }); })
+      .then(function () { if (pc === c && !ended) { mySdp = mangle(c.localDescription.sdp); signal.send({ t: 'offer', sdp: mySdp, re: id }); } })
       .catch(function () {});
   }
   function answer(sdp, re) {
@@ -793,12 +839,12 @@ function Match(opts) {
       .then(function () { return gathered(c); })
       .then(function () {
         if (pc !== c || ended) return;
-        lastAnswer = mangle(c.localDescription.sdp);
+        lastAnswer = mySdp = mangle(c.localDescription.sdp);
         signal.send({ t: 'answer', sdp: lastAnswer, re: re });
       })
       .catch(function () { if (pc === c) { lastOffer = null; set(everPlayed ? 'redialing' : 'looking'); } });
   }
-  // A dropped link: the game simply waits (lockstep), and the devices pair again by sound.
+  // A dropped link: the app waits (a lockstep game simply holds its tick), and the devices pair again by sound.
   function redial() {
     if (ended) return;
     if (pc) { try { pc.close(); } catch (e) {} }
@@ -812,6 +858,25 @@ function Match(opts) {
     signal.wake();
     if (host) offer();
   }
+  // Can the two devices reach each other at all? On a network that lets them, the handshake's checks are answered in
+  // milliseconds; when none of ours is answered and none of theirs arrives, the network keeps them apart (a guest or
+  // café Wi-Fi with client isolation, a VPN), or they are on two networks: said at once, not after minutes of retries.
+  function reach() {
+    var c = pc;
+    if (!c || !c.getStats) return;
+    probing = true;
+    c.getStats().then(function (stats) {
+      probing = false;
+      if (pc !== c || ended || everPlayed || linked()) return;
+      var sent = 0, heard = 0;
+      stats.forEach(function (r) {
+        if (r.type !== 'candidate-pair') return;
+        sent += r.requestsSent || 0;
+        heard += (r.responsesReceived || 0) + (r.requestsReceived || 0);
+      });
+      if (sent >= 3 && !heard) { why = apartWhy(mySdp, theirSdp); set('blocked', why); }
+    }, function () { probing = false; });
+  }
   // Tests rewrite what a device says about itself (window.blipNetMangle), to play a network that drops it.
   function mangle(sdp) { return root.blipNetMangle ? root.blipNetMangle(sdp) : sdp; }
 
@@ -822,7 +887,7 @@ function Match(opts) {
     if (!m || typeof m.t !== 'string') { refused++; return; }
     heardAt = Date.now();
     if (m.t === 'hi') {
-      // One greeting per link: the peer must be the same game and build, in the other seat, and after a drop the
+      // One greeting per link: the peer must be the same app and build, in the other seat, and after a drop the
       // same page as before.
       if (greeted) { refused++; return; }
       if (m.build !== build || m.game !== game) return set('mismatch');
@@ -843,7 +908,7 @@ function Match(opts) {
       playedAt = Date.now();
       set('playing');
     } else if (m.t === 'go') {
-      // The other player goes on to `to` (a game, a menu: the page's own names), and this one follows.
+      // The other device goes on to `to` (a game, a menu, a next step: the page's own names), and this one follows.
       if (!greeted || typeof m.to !== 'string' || !m.to || m.to.length > 64 || !validCode(m.code) || (m.seat !== 1 && m.seat !== 2)) { refused++; return; }
       // Both at once: the host's choice stands.
       if (moving && host) return;
@@ -881,6 +946,7 @@ function Match(opts) {
       if (host && waited > T.giveUp) return redial();
       if (!host && waited > T.unheard) return set('unheard');
       if (waited > T.slow && status === 'connecting') set('slow');
+      if (waited > T.reach && !probing) reach();
     }
   }
 
@@ -949,6 +1015,9 @@ function Match(opts) {
       return moving;
     },
     get moving() { return moving; },
+    /** Why a blocked match could not link: 'apart' (one network that keeps devices apart) or 'networks' (the two are on
+     * different networks); null otherwise. */
+    get why() { return why; },
     end: function () { set('left'); },
     close: function () { set('left'); }
   };
@@ -990,6 +1059,6 @@ var follow = {
   }
 };
 
-root.BlipNet = { follow: follow, version: '1.0.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
+root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.1.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
   wifiCheck: wifiCheck, BeepSignal: BeepSignal, Match: Match, plug: plug, ENDS: ENDS, T: T };
 }());

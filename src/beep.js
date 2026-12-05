@@ -304,22 +304,35 @@ function compact(sdp, kind, code, game, re) {
   hex.forEach(function (h) { out.push(parseInt(h, 16)); });
   out.push(setup);
   str(game);
-  var cands = [];
-  (sdp.match(/^a=candidate:.+$/gm) || []).forEach(function (c) {
+  // A device on several networks (Wi-Fi and mobile data, a VPN, a laptop's virtual bridges) has more addresses than a beep
+  // carries: one per network first, so the network both devices share is among them; never loopback, link-local or
+  // self-assigned ones, which reach no other device; carrier-grade NAT (100.64/10: mobile data, some VPNs) last.
+  var found = [];
+  (sdp.match(/^a=candidate:.+$/gm) || []).forEach(function (c, order) {
     var w = c.split(' ');
-    if (w[2].toLowerCase() !== 'udp' || w[7] !== 'host' || cands.length >= MAX_CANDIDATES) return;
-    var addr = w[4], port = Number(w[5]), bytes = null, type;
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) { type = 0; bytes = addr.split('.').map(Number); }
-    else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.local$/i.test(addr)) {
+    if (w.length < 8 || w[2].toLowerCase() !== 'udp' || w[7] !== 'host') return;
+    var addr = w[4], port = Number(w[5]), bytes = null, type, net = addr, rank = 0;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) {
+      type = 0; bytes = addr.split('.').map(Number);
+      if (bytes.some(function (b) { return b > 255; }) || bytes[0] === 127 || bytes[0] === 0 || (bytes[0] === 169 && bytes[1] === 254)) return;
+      if (bytes[0] === 100 && bytes[1] >= 64 && bytes[1] < 128) rank = 1;
+      net = bytes.slice(0, 3).join('.');
+    } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.local$/i.test(addr)) {
       type = 1; bytes = addr.slice(0, 36).replace(/-/g, '').match(/../g).map(function (h) { return parseInt(h, 16); });
     } else if (addr.indexOf(':') >= 0) {
       var v6 = expand6(addr);
       if (!v6) return;
+      if (v6.every(function (b, i) { return i < 15 ? b === 0 : b <= 1; }) || (v6[0] === 0xfe && (v6[1] & 0xc0) === 0x80)) return;
       type = 2; bytes = v6;
+      net = v6.slice(0, 8).join('.');
     }
     if (!bytes || !(port > 0 && port < 65536)) return;
-    cands.push([type].concat(bytes, [port >> 8, port & 255]));
+    found.push({ rank: rank, order: order, net: net, bytes: [type].concat(bytes, [port >> 8, port & 255]) });
   });
+  found.sort(function (a, b) { return a.rank - b.rank || a.order - b.order; });
+  var seen = {}, first = [], again = [];
+  found.forEach(function (f) { (seen[f.net] ? again : first).push(f); seen[f.net] = true; });
+  var cands = first.concat(again).slice(0, MAX_CANDIDATES).map(function (f) { return f.bytes; });
   out.push(cands.length);
   cands.forEach(function (c) { out.push.apply(out, c); });
   return Uint8Array.from(out);

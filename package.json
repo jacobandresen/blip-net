@@ -1,7 +1,7 @@
 {
   "name": "blip-net",
-  "version": "1.0.0",
-  "description": "Two devices, one game, no server: pairing by sound (the blip-beep), a WebRTC link and deterministic lockstep.",
+  "version": "1.1.0",
+  "description": "Two devices, no server: pair by sound (the blip-beep), talk over a direct WebRTC link on the local network, and keep in step with deterministic lockstep. For games, and for anything two devices do together.",
   "type": "module",
   "license": "MIT",
   "exports": {
@@ -15,7 +15,7 @@
   "scripts": {
     "build": "node tools/build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:browser": "npm run build && node --test test/browser/*.test.mjs",
+    "test:browser": "npm run build && node --test --test-concurrency=1 test/browser/*.test.mjs",
     "test:rust": "cargo test --release --manifest-path rust/Cargo.toml"
   },
   "devDependencies": {
