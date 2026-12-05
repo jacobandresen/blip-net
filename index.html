@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blip-net demo</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 520px; margin: 40px auto; padding: 0 16px; background: #14121c; color: #f4ecd8; }
+  button { font: inherit; padding: 10px 18px; margin: 4px; border: 2px solid #111; border-radius: 12px; cursor: pointer; }
+  .send { background: #ff6fa8; } .catch { background: #5fd8ff; } .tap { background: #ffd35a; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 13px; color: #c9bfa8; }
+</style>
+<h1>blip-net</h1>
+<p>Open this page on two devices on the same Wi-Fi. On one tap <b>Send the beep</b>, on the other <b>Catch the beep</b>,
+and hold them close. Then tap to send a hello.</p>
+<p><button class="send" data-seat="1">🔊 Send the beep</button><button class="catch" data-seat="2">👂 Catch the beep</button>
+<button class="tap" hidden>👋 Say hi</button></p>
+<p id="status"></p>
+<div id="log"></div>
+<script src="dist/blip-net.js"></script>
+<script>
+  var status = document.getElementById('status'), log = document.getElementById('log'), hi = document.querySelector('.tap');
+  function say(s) { log.textContent = s + '\n' + log.textContent; }
+  document.querySelectorAll('[data-seat]').forEach(function (b) {
+    b.onclick = function () {
+      var seat = Number(b.dataset.seat), code = seat === 1 ? BlipNet.tableCode(BlipNet.cryptoRandom) : null, match;
+      var signal = BlipNet.BeepSignal(seat, 'demo', code, function (c) { match.code = c; });
+      signal.onState = function (s) { status.textContent = s; };
+      match = BlipNet.Match({ seat: seat, game: 'demo', code: code, build: 'demo', signal: signal,
+        onStatus: function (s) { status.textContent = s; hi.hidden = s !== 'playing'; say('status: ' + s); } });
+      document.querySelectorAll('[data-seat]').forEach(function (x) { x.disabled = true; });
+      hi.onclick = function () { match.send(new TextEncoder().encode('hi from seat ' + seat)); };
+      setInterval(function () { for (var p; (p = match.recv());) say('got: ' + new TextDecoder().decode(p)); }, 50);
+      signal.begin();
+    };
+  });
+</script>
+</html>

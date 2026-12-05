@@ -1,0 +1,11 @@
+[package]
+name = "blip-net"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Deterministic lockstep for two devices playing one game: inputs, checksums, records."
+repository = "https://github.com/jacobandresen/blip-net"
+publish = false
+
+[dependencies]

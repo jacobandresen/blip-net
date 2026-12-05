@@ -1,0 +1,78 @@
+# blip-net
+
+Two devices, one game, no server. Hold two phones close: they pair by a short sound, the **blip-beep**, then play
+over the Wi-Fi they share, kept in step by deterministic lockstep.
+
+- **The blip-beep** (`src/beep.js`, `window.BlipBeep`): a modem in the air. Six tones at once, Reed-Solomon mended,
+  about three seconds for a WebRTC offer packed into ~90 bytes. Heard through noise, tinny speakers, echoes and
+  clocks apart.
+- **The link** (`src/net.js`, `window.BlipNet`): the host beeps its offer, the guest beeps its answer, and a WebRTC
+  data channel opens between them on the local network (host candidates only: no STUN, no TURN, no signalling
+  server, no internet). A `Match` carries the game's packets and tells its status: looking, connecting, playing,
+  waiting, redialing (a dropped link is mended by beep), moving, and the ends (left, blocked, unheard, mismatch,
+  busy, desync).
+- **Going on together**: `match.go(to)` takes the other player along to the next page (another game, a menu). Both
+  leave without a goodbye and meet again there by beep, in the same seats, with a fresh table code.
+- **Lockstep** (`rust/`, the `blip-net` crate): each device runs the whole game; inputs are exchanged and applied
+  a few ticks later on both, checksums compared every second. No clock, no sockets, no game: the arithmetic and
+  the wire format, plus the five calls a WebAssembly game makes into the page.
+
+It knows nothing of any particular game or site.
+
+## Use
+
+```html
+<script src="https://cdn.jsdelivr.net/gh/jacobandresen/blip-net@v1.0.0/dist/blip-net.js"></script>
+<script>
+  const seat = 1;                                   // 1 the host (beeps first), 2 the guest (listens first)
+  const code = seat === 1 ? BlipNet.tableCode(BlipNet.cryptoRandom) : null;
+  let match;
+  const signal = BlipNet.BeepSignal(seat, 'mygame', code, (heard) => { match.code = heard; });
+  match = BlipNet.Match({ seat, game: 'mygame', code, build: 'v1', signal,
+    onStatus: (s) => console.log(s),                // "playing" once linked
+    onGo: (ticket) => { BlipNet.follow.save(ticket); location.href = ticket.to + '.html'; } });
+  button.onclick = () => signal.begin();            // sound and the microphone need a tap
+  // match.send(bytes), match.recv() -> bytes | null, match.seed (the same on both), match.go('level2')
+  // On the next page: const ticket = BlipNet.follow.take('level2') gives the seat and the code to pair with.
+</script>
+```
+
+A WebAssembly game links the crate and lets the page answer its calls:
+`BlipNet.plug(importObject.env, () => match, () => memory)`.
+
+```toml
+[dependencies]
+blip-net = { git = "https://github.com/jacobandresen/blip-net", tag = "v1.0.0" }
+```
+
+```rust
+let mut ls = blip_net::Lockstep::new(seat, blip_net::DELAY, false);
+let packet = ls.sample(my_input);          // send it
+ls.receive(&their_packet)?;                // what came
+if ls.ready() { let [p1, p2] = ls.advance(); /* play the tick */ }
+```
+
+Both devices need a microphone and a speaker, and the same Wi-Fi; a network that keeps devices apart (guest Wi-Fi,
+a VPN) is named as such (`blocked`).
+
+## Testing hooks
+
+Set before the script loads: `window.blipNetTimes` (shorter waits), `window.blipBeepTap(pcm, rate)` (every beep a
+page plays, to carry it to another page's fake microphone), `window.blipNetMangle(sdp)` (rewrite what a device says
+about itself, to play a network that drops it).
+
+## Develop
+
+```sh
+npm install
+npm test               # the modem and the pure parts, in node
+npm run test:browser   # two Chromium pages pair through a simulated air and talk (CHROMIUM=/path/to/chrome)
+npm run test:rust      # the lockstep against loss, reordering, outages and hostile packets
+npm run build          # dist/blip-net.js, the one file a page loads
+```
+
+A release is a new tag (`v1.0.1`); jsDelivr serves the built file from it.
+
+## Licence
+
+MIT.

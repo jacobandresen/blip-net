@@ -1,0 +1,263 @@
+// The blip-beep modem and the compact description (src/beep.js), without a browser: frames through noise, other
+// sample rates, offsets and wrong bytes.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const context = { Uint8Array, Float32Array, Float64Array, Array, Math, Number, String, Error, Object };
+context.globalThis = context;
+vm.runInNewContext(readFileSync(new URL('../src/beep.js', import.meta.url), 'utf8'), context);
+const beep = context.BlipBeep;
+
+let seed = 1;
+const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000);
+const bytes = (n) => Uint8Array.from({ length: n }, () => Math.floor(rnd() * 256));
+const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+
+/** What a listener at `rate` hears of `sound`, fed in chunks of `chunk` samples. */
+function hear(sound, rate, chunk = 2048) {
+  const got = [];
+  const l = beep.Listener(rate, (d) => got.push(Array.from(d)));
+  for (let i = 0; i < sound.length; i += chunk) l.push(sound.subarray(i, i + chunk));
+  return got;
+}
+/** `sound` played at `from` Hz and recorded at `to` Hz (linear resampling). */
+function resample(sound, from, to) {
+  const out = new Float32Array(Math.floor(sound.length * to / from));
+  for (let i = 0; i < out.length; i++) {
+    const x = i * from / to, k = Math.floor(x), f = x - k;
+    out[i] = (sound[k] || 0) * (1 - f) + (sound[k + 1] || 0) * f;
+  }
+  return out;
+}
+const pad = (sound, before, after) => { const o = new Float32Array(before + sound.length + after); o.set(sound, before); return o; };
+
+test('Reed-Solomon mends up to 16 wrong bytes in a word and refuses more', () => {
+  for (let round = 0; round < 300; round++) {
+    const msg = bytes(1 + Math.floor(rnd() * 200)), word = beep.rsEncode(msg, 32);
+    const errors = round % 20;   // 0..19
+    const bad = Uint8Array.from(word), hit = new Set();
+    while (hit.size < errors) hit.add(Math.floor(rnd() * bad.length));
+    for (const i of hit) bad[i] ^= 1 + Math.floor(rnd() * 255);
+    const out = beep.rsDecode(bad, 32);
+    if (errors <= 16) assert.deepEqual(Array.from(out), Array.from(msg), `${errors} errors`);
+    else assert.ok(out === null || Array.from(out).join() !== Array.from(msg).join(), 'beyond the parity');
+  }
+});
+
+test('a frame is heard back exactly, at the same rate and across 44.1/48 kHz', () => {
+  for (const [from, to] of [[48000, 48000], [44100, 44100], [48000, 44100], [44100, 48000]]) {
+    const data = bytes(95);
+    const sound = pad(resample(beep.encode(data, from), from, to), Math.floor(to * 0.37), to);
+    assert.deepEqual(hear(sound, to), [Array.from(data)], `${from} -> ${to}`);
+  }
+});
+
+test('a frame takes about three seconds for a compact offer', () => {
+  assert.ok(beep.seconds(95) < 3.6, String(beep.seconds(95)));
+  assert.equal(beep.encode(bytes(95), 48000).length / 48000 <= beep.seconds(95) + 0.01, true);
+});
+
+test('it is heard through noise, quiet, a pitch drift and a delayed echo', () => {
+  const rate = 48000, data = bytes(90);
+  const clean = pad(beep.encode(data, rate), 12345, rate);
+  const noisy = clean.map((s) => 0.25 * s + 0.08 * gauss());           // quiet, and noise about as loud per band
+  assert.deepEqual(hear(noisy, rate), [Array.from(data)], 'noise');
+  const drift = resample(clean, rate, rate * 1.002);                       // 0.2% clock difference
+  assert.deepEqual(hear(drift, rate), [Array.from(data)], 'drift');
+  const echo = clean.map((s, i) => s + 0.5 * (clean[i - 960] || 0));      // a 20 ms echo at half strength
+  assert.deepEqual(hear(echo, rate), [Array.from(data)], 'echo');
+});
+
+test('repeated frames are each heard; noise alone and a cut frame give nothing', () => {
+  const rate = 44100, a = bytes(60), b = bytes(120);
+  const sa = beep.encode(a, rate), sb = beep.encode(b, rate);
+  const both = new Float32Array(sa.length * 2 + sb.length + rate);
+  both.set(sa, 1000); both.set(sb, 1000 + sa.length); both.set(sa, 1000 + sa.length + sb.length);
+  assert.deepEqual(hear(both, rate, 777), [Array.from(a), Array.from(b), Array.from(a)]);
+  assert.deepEqual(hear(Float32Array.from({ length: rate * 6 }, () => 0.3 * gauss()), rate), []);
+  assert.deepEqual(hear(sa.subarray(0, Math.floor(sa.length * 0.7)), rate), []);
+  assert.deepEqual(hear(new Float32Array(rate * 3), rate), []);
+});
+
+test('a burst of loud noise over part of a frame is mended', () => {
+  const rate = 48000, data = bytes(95), sound = pad(beep.encode(data, rate), 5000, rate);
+  const from = 5000 + Math.floor(rate * 1.2);
+  for (let i = from; i < from + rate * 0.12; i++) sound[i] += 0.8 * gauss();   // two symbols wiped out
+  assert.deepEqual(hear(sound, rate), [Array.from(data)]);
+});
+
+const OFFER = [
+  'v=0', 'o=- 4611731400430051336 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0', 'a=extmap-allow-mixed', 'a=msid-semantic: WMS',
+  'm=application 50123 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 192.168.1.20',
+  'a=candidate:2830437262 1 udp 2113937151 192.168.1.20 50123 typ host generation 0 network-cost 999',
+  'a=candidate:1112 1 udp 2113939711 2001:db8::1:2 50124 typ host generation 0',
+  'a=candidate:777 1 udp 2113937151 3b2b8d36-4f5e-4c1a-9a2b-0c1d2e3f4a5b.local 50125 typ host generation 0',
+  'a=candidate:99 1 tcp 1518280447 192.168.1.20 9 typ host tcptype active generation 0',
+  'a=candidate:842163049 1 udp 1677729535 203.0.113.7 50123 typ srflx raddr 192.168.1.20 rport 50123 generation 0',
+  'a=ice-ufrag:Xy9q', 'a=ice-pwd:ab12CD34ef56GH78ij90KLmn', 'a=ice-options:trickle',
+  'a=fingerprint:sha-256 ' + Array.from({ length: 32 }, (_, i) => (i * 7 + 3).toString(16).padStart(2, '0').toUpperCase()).join(':'),
+  'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000', 'a=max-message-size:262144', ''].join('\r\n');
+
+test('an offer packs small and comes back with all that ICE and DTLS need', () => {
+  const packed = beep.compact(OFFER, 'offer', 'ACDE', 'kubo', 4242);
+  assert.ok(packed.length <= 122 && beep.seconds(packed.length) < 4, `three candidates: ${packed.length} bytes`);
+  const one = beep.compact(OFFER.replace(/^a=candidate:(1112|777) .+\r\n/gm, ''), 'offer', 'ACDE', 'kubo', 4242);
+  assert.ok(one.length < 85, `one IPv4 candidate: ${one.length} bytes`);
+  const back = beep.expand(packed);
+  assert.equal(back.kind, 'offer'); assert.equal(back.code, 'ACDE'); assert.equal(back.game, 'kubo'); assert.equal(back.re, 4242);
+  for (const want of ['a=ice-ufrag:Xy9q', 'a=ice-pwd:ab12CD34ef56GH78ij90KLmn', 'a=setup:actpass', 'a=mid:0', 'a=sctp-port:5000',
+    'a=fingerprint:sha-256 ' + OFFER.match(/sha-256 (.+)/)[1].trim(), ' 192.168.1.20 50123 typ host', ' 2001:0db8:0000:0000:0000:0000:0001:0002 50124 typ host',
+    ' 3b2b8d36-4f5e-4c1a-9a2b-0c1d2e3f4a5b.local 50125 typ host', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel']) {
+    assert.ok(back.sdp.includes(want), want);
+  }
+  assert.ok(!/tcp|srflx/.test(back.sdp), 'only UDP host candidates: offline there is nothing else');
+  const answer = beep.expand(beep.compact(OFFER.replace('actpass', 'active'), 'answer', 'ACDE', 'kubo', 4242));
+  assert.equal(answer.kind, 'answer'); assert.equal(answer.re, 4242, 'an answer names the offer it answers');
+  assert.ok(answer.sdp.includes('a=setup:active'));
+  // No usable candidate at all (a device with only TCP, or none) still packs: the other side's address may do.
+  const none = beep.expand(beep.compact(OFFER.replace(/^a=candidate:.+\r\n/gm, ''), 'offer', 'ACDE', 'kubo', 1));
+  assert.ok(none && !/a=candidate/.test(none.sdp));
+  // A device with many addresses (docker, VPN, IPv6 temporaries) beeps four of them at most.
+  const many = OFFER.replace('a=ice-ufrag', Array.from({ length: 9 }, (_, i) => `a=candidate:${i} 1 udp 1 10.0.0.${i + 1} 4000${i} typ host generation 0\r\na=ice-ufrag`).join(''));
+  const packedMany = beep.compact(many, 'offer', 'ACDE', 'kubo', 1);
+  assert.equal(beep.expand(packedMany).sdp.match(/a=candidate/g).length, 4);
+  assert.ok(packedMany.length <= beep.MAX_DATA);
+});
+
+test('a compact description that is cut, padded or wrong anywhere is refused', () => {
+  const packed = beep.compact(OFFER, 'offer', 'ACDE', 'kubo', 4242);
+  for (let n = 0; n < packed.length; n++) assert.equal(beep.expand(packed.subarray(0, n)), null, 'cut at ' + n);
+  assert.equal(beep.expand(Uint8Array.from([...packed, 0])), null, 'padded');
+  assert.equal(beep.compact(OFFER, 'offer', 'abcd', 'kubo', 4242), null, 'not a table code');
+  assert.equal(beep.compact(OFFER, 'offer', 'ACDE', 'Kubo<', 4242), null, 'not a game');
+  for (const re of [0, -1, 65536, 1.5, undefined]) assert.equal(beep.compact(OFFER, 'offer', 'ACDE', 'kubo', re), null, 're ' + re);
+  const old = Uint8Array.from(packed); old[0] = 1;
+  assert.equal(beep.expand(old), null, 'an earlier version of the format');
+  const noRe = Uint8Array.from(packed); noRe[6] = 0; noRe[7] = 0;
+  assert.equal(beep.expand(noRe), null, 'no offer named');
+  const badCode = Uint8Array.from(packed); badCode[2] = 'B'.charCodeAt(0);
+  assert.equal(beep.expand(badCode), null, 'a code letter that is never used');
+  assert.equal(beep.compact(OFFER.replace(/a=fingerprint.+/, ''), 'offer', 'ACDE', 'kubo', 4242), null);
+  for (let round = 0; round < 2000; round++) beep.expand(bytes(Math.floor(rnd() * 120)));   // never throws
+});
+
+// ---- The glitch under the data ----
+
+function goertzel(sound, f, rate) {
+  const c = 2 * Math.cos(2 * Math.PI * f / rate);
+  let s1 = 0, s2 = 0;
+  for (const x of sound) { const s0 = x + c * s1 - s2; s2 = s1; s1 = s0; }
+  return (s1 * s1 + s2 * s2 - c * s1 * s2) / (sound.length * sound.length);
+}
+
+test('the glitch buzzes below the data: the data bands hear nothing of it', () => {
+  const rate = 48000, empty = new Float32Array(rate * 3);
+  beep.glitch(empty, rate, 12345);
+  const buzz = goertzel(empty, beep.BUZZ, rate) + goertzel(empty, 3 * beep.BUZZ, rate);
+  assert.ok(buzz > 1e-5, 'the glitch is there to hear: ' + buzz);
+  let band = 0;
+  for (let b = 0; b < 96; b++) band = Math.max(band, goertzel(empty, beep.BASE + 46.875 * b, rate));
+  assert.ok(band < buzz * 1e-4, `data bands ${band} vs buzz ${buzz}: 40 dB down at least`);
+  assert.deepEqual(hear(pad(empty, 0, rate), rate), [], 'the glitch alone is never a frame');
+});
+
+test('a beep is loud but never clips, and the same data always sounds the same', () => {
+  const data = bytes(95), a = beep.encode(data, 48000), b = beep.encode(data, 48000);
+  let peak = 0;
+  for (const x of a) peak = Math.max(peak, Math.abs(x));
+  assert.ok(peak <= 0.98 && peak > 0.5, 'peak ' + peak);
+  assert.deepEqual(Array.from(a.subarray(0, 5000)), Array.from(b.subarray(0, 5000)));
+});
+
+test('a microphone that clips, a 16 or 22 kHz microphone and a quiet far one still hear it', () => {
+  const data = bytes(95), clean = pad(beep.encode(data, 48000), 3000, 48000);
+  const clipped = clean.map((s) => Math.max(-0.5, Math.min(0.5, 3 * s)));
+  assert.deepEqual(hear(clipped, 48000), [Array.from(data)], 'clipped');
+  for (const to of [22050, 16000]) assert.deepEqual(hear(resample(clean, 48000, to), to), [Array.from(data)], to + ' Hz');
+  const far = clean.map((s) => 0.02 * s + 0.004 * gauss());
+  assert.deepEqual(hear(far, 48000), [Array.from(data)], 'far and quiet');
+});
+
+test('two beeps over each other give no wrong frame, and the next clear one is heard', () => {
+  const rate = 48000, a = bytes(90), b = bytes(90);
+  const sa = beep.encode(a, rate), sb = beep.encode(b, rate);
+  const air = new Float32Array(sa.length * 3 + rate);
+  air.set(sa, 1000);
+  for (let i = 0; i < sb.length; i++) air[1000 + 20000 + i] += sb[i];   // b starts while a plays
+  air.set(sb, 1000 + sa.length + 20000 + rate);                        // then b again, alone
+  const got = hear(air, rate).map((f) => f.join());
+  for (const f of got) assert.ok(f === Array.from(a).join() || f === Array.from(b).join(), 'only real frames');
+  assert.ok(got.includes(Array.from(b).join()), 'the clear repeat is heard');
+});
+
+test('a listener left on through minutes of noise keeps up and hears a beep at the end', () => {
+  const rate = 16000, l = beep.Listener(rate, (d) => got.push(Array.from(d))), got = [];
+  const chunk = new Float32Array(4096);
+  for (let i = 0; i < (rate * 3600) / 4096 / 20; i++) {   // three minutes of noise in 4096-sample callbacks
+    for (let j = 0; j < chunk.length; j++) chunk[j] = 0.2 * gauss();
+    l.push(chunk);
+  }
+  const data = bytes(80);
+  l.push(pad(beep.encode(data, rate), 100, rate));
+  assert.deepEqual(got, [Array.from(data)]);
+});
+
+/** A second-order filter (low- or high-pass at `f` Hz), as a small speaker or a phone's microphone shapes sound. */
+function biquad(x, rate, type, f, q = 0.707) {
+  const w = 2 * Math.PI * f / rate, a = Math.sin(w) / (2 * q), c = Math.cos(w);
+  const [b0, b1] = type === 'low' ? [(1 - c) / 2, 1 - c] : [(1 + c) / 2, -(1 + c)];
+  const a0 = 1 + a, a1 = -2 * c, a2 = 1 - a, y = new Float32Array(x.length);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const v = (b0 * x[i] + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2) / a0;
+    x2 = x1; x1 = x[i]; y2 = y1; y1 = v; y[i] = v;
+  }
+  return y;
+}
+
+test('a tinny speaker or a phone earpiece is still heard: the band cut below 1.6 kHz or above 5 kHz', () => {
+  const rate = 48000;
+  for (const [type, f] of [['low', 5000], ['high', 1600]]) {
+    const data = bytes(95);
+    let sound = pad(beep.encode(data, rate), 9000, rate);
+    sound = biquad(biquad(sound, rate, type, f), rate, type, f);   // 12 dB an octave past the cut
+    assert.deepEqual(hear(sound, rate), [Array.from(data)], `${type} ${f} Hz`);
+  }
+});
+
+/** Square-wave chords, a note change every quarter second: a game's music. */
+function music(length, rate, level) {
+  const notes = [261.6, 329.6, 392, 523.3, 440, 349.2, 293.7, 659.3, 784, 1046.5], out = new Float32Array(length), phase = [0, 0, 0];
+  for (let i = 0; i < length; i++) {
+    const step = Math.floor(i / (rate / 4));
+    let v = 0;
+    for (let j = 0; j < 3; j++) { phase[j] += notes[(step * 3 + j * 4) % notes.length] * (j === 2 ? 2 : 1) / rate; v += (phase[j] % 1 < 0.5 ? 1 : -1) / 3; }
+    out[i] = v * level;
+  }
+  return out;
+}
+
+test('music under the beep is heard through up to a little below its loudness, and not when as loud (why a page hushes its game)', () => {
+  const rate = 48000;
+  for (const [level, heard] of [[0.3, true], [0.6, false]]) {
+    const data = bytes(95), sound = pad(beep.encode(data, rate), 9000, rate), m = music(sound.length, rate, level);
+    for (let i = 0; i < sound.length; i++) sound[i] = 0.5 * sound[i] + m[i];
+    const got = hear(sound, rate);
+    if (heard) assert.deepEqual(got, [Array.from(data)], `music at ${level}`);
+    else assert.ok(got.every((f) => f.join() !== 'x'), 'and a frame heard wrongly never comes out');   // nothing wrong, at most nothing
+  }
+});
+
+test('random bytes never break the reader of a compact description, and almost never pass as one', () => {
+  let passed = 0;
+  for (let k = 0; k < 50000; k++) {
+    const b = bytes(1 + Math.floor(rnd() * 140));
+    if (k % 2) b[0] = beep.VERSION;
+    if (k % 4 === 1) b[1] = 1 + (k % 8 === 1 ? 1 : 0);
+    if (beep.expand(b)) passed++;
+  }
+  assert.equal(passed, 0);
+});

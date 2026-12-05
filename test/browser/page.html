@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>blip-net test device</title>
+<script src="../../dist/blip-net.js"></script>
+<script>
+// One device in the tests: ?seat=1|2, &code=, &build=, &game=. The test begins the beep (signal.begin()).
+var q = new URLSearchParams(location.search), seat = Number(q.get('seat')), code = q.get('code') || null;
+var ticket = q.get('follow') ? BlipNet.follow.take(q.get('follow')) : null;
+if (ticket) { seat = ticket.seat; code = ticket.code; }
+window.__statuses = []; window.__sounds = []; window.__got = []; window.__tickets = [];
+var match = null;
+var signal = BlipNet.BeepSignal(seat, q.get('game') || 'demo', code, function (c) { match.code = c; });
+signal.onState = function (s) { __sounds.push(s); };
+match = BlipNet.Match({ seat: seat, game: q.get('game') || 'demo', code: code, build: q.get('build') || 'b1', signal: signal,
+  onStatus: function (s) { __statuses.push(s); },
+  onGo: function (t) { __tickets.push(t); BlipNet.follow.save(t); } });
+window.addEventListener('pagehide', function () { match.close(); });
+window.__match = match; window.__signal = signal; window.__ticket = ticket;
+var n = 0;
+setInterval(function () {
+  if (match.status === 'playing') match.send(Uint8Array.of(seat, n++ & 255));
+  for (var p; (p = match.recv());) __got.push(Array.from(p));
+}, 40);
+</script>
