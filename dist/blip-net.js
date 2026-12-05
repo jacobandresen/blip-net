@@ -205,14 +205,64 @@ function Listener(rate, onFrame) {
   }
   function E(k) { return energy[k - hopBase]; }
   function at(p, s) { return p + HOPS * s + 2; }   // the window in the middle of symbol s of a frame at hop p
-  function read(p, s) {
-    var e = E(at(p, s)), row = [];
+  // A symbol's sound: the windows a hop either side of its middle too, all inside its steady part. Added up, noise
+  // averages out where the tone does not.
+  function sym(p, s) {
+    var k = at(p, s), a = E(k - 1), b = E(k), c = E(k + 1), e = new Float32Array(b.length);
+    for (var i = 0; i < e.length; i++) e[i] = a[i] + b[i] + c[i];
+    return e;
+  }
+  // Each band's energies as shares of the band, so a loud copy and a quiet one weigh alike when added up.
+  function shares(e) {
+    var out = new Float32Array(e.length);
+    for (var tone = 0; tone < TONES; tone++) {
+      var all = 1e-12;
+      for (var b = 0; b < BINS; b++) all += e[tone * BINS + b];
+      for (b = 0; b < BINS; b++) out[tone * BINS + b] = e[tone * BINS + b] / all;
+    }
+    return out;
+  }
+  function pick(e) {
+    var row = [];
     for (var tone = 0; tone < TONES; tone++) {
       var best = 0;
       for (var b = 1; b < BINS; b++) if (e[tone * BINS + b] > e[tone * BINS + best]) best = b;
       row.push(best);
     }
     return row;
+  }
+  function read(p, s) { return pick(sym(p, s)); }
+  // A frame heard too broken to mend: its sound is kept, and added to the next copy of the same length (the other
+  // device says it again), whose noise falls elsewhere. The CRC still has the last word.
+  var KEEP = 4, kept = [];
+  function decode(rows, L) {
+    var body = rsDecode(Uint8Array.from(bytesOf(rows.map(pick)).slice(0, L)), PARITY);
+    if (!body) return null;
+    var data = body.subarray(0, body.length - 2), c = crc16(data);
+    return body[body.length - 2] === c >> 8 && body[body.length - 1] === (c & 255) ? data : null;
+  }
+  function mended(rows, L, p) {
+    var data = decode(rows, L);
+    if (data) return data;
+    var mine = rows.map(shares), span = HOPS * (LEAD + rows.length);
+    // The same sound read a hop or two along is one copy, not two.
+    kept = kept.filter(function (k) { return Math.abs(k.p - p) >= span; });
+    for (var k = kept.length - 1; k >= 0; k--) {
+      if (kept[k].L !== L) continue;
+      var sum = mine.map(function (e, s) { var o = new Float32Array(e.length); for (var i = 0; i < e.length; i++) o[i] = e[i] + kept[k].rows[s][i]; return o; });
+      data = decode(sum, L);
+      if (data) { kept.splice(k, 1); return data; }
+      // Three copies together, when two are not enough.
+      for (var j = k - 1; j >= 0; j--) {
+        if (kept[j].L !== L || Math.abs(kept[j].p - kept[k].p) < span) continue;
+        var three = sum.map(function (e, s) { var o = new Float32Array(e.length); for (var i = 0; i < e.length; i++) o[i] = e[i] + kept[j].rows[s][i]; return o; });
+        data = decode(three, L);
+        if (data) { kept.splice(k, 1); kept.splice(j, 1); return data; }
+      }
+    }
+    kept.push({ L: L, rows: mine, p: p });
+    if (kept.length > KEEP) kept.shift();
+    return null;
   }
   function bytesOf(rows) {
     var out = [];
@@ -222,7 +272,7 @@ function Listener(rate, onFrame) {
   function score(p) {   // how much of each band's sound is on the preamble's pitch, 0..1
     var sum = 0;
     for (var s = 0; s < PREAMBLE.length; s++) {
-      var e = E(at(p, s));
+      var e = sym(p, s);
       for (var tone = 0; tone < TONES; tone++) {
         var all = 1e-12;
         for (var b = 0; b < BINS; b++) all += e[tone * BINS + b];
@@ -240,7 +290,8 @@ function Listener(rate, onFrame) {
   function tryFrame(p) {   // true: done with p (decoded, or not a frame); false: wait for more sound
     var have = hopBase + energy.length;
     if (at(p, LEAD - 1) + 2 > have) return false;
-    if (score(p) < 0.35) return true;
+    // Noise alone scores about 1/16; a preamble under noise as loud as the tones per band, about 0.3.
+    if (score(p) < 0.18) return true;
     for (var d = 1; d <= 2; d++) if (at(p + d, LEAD - 1) + 2 <= have && score(p + d) > score(p)) return true;
     if (p - 1 >= hopBase && score(p - 1) > score(p)) return true;
     var L = length(p);
@@ -248,11 +299,9 @@ function Listener(rate, onFrame) {
     var rows = Math.ceil(L / 3);
     if (at(p, LEAD + rows - 1) + 2 > have) return false;
     var r = [];
-    for (var s = 0; s < rows; s++) r.push(read(p, LEAD + s));
-    var body = rsDecode(Uint8Array.from(bytesOf(r).slice(0, L)), PARITY);
-    if (!body) return true;
-    var data = body.subarray(0, body.length - 2), c = crc16(data);
-    if (body[body.length - 2] !== c >> 8 || body[body.length - 1] !== (c & 255)) return true;
+    for (var s = 0; s < rows; s++) r.push(sym(p, LEAD + s));
+    var data = mended(r, L, p);
+    if (!data) return true;
     scan = at(p, LEAD + rows);
     onFrame(data);
     return 'skip';

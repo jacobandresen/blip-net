@@ -347,3 +347,58 @@ test('a device on several networks beeps one address per network, the useless on
   // Only useless addresses: nothing to beep, so nothing is.
   assert.deepEqual(beep.expand(beep.compact(head.concat([cand(1, '127.0.0.1', 1), cand(2, 'fe80::2', 2)], ['']).join('\r\n'), 'offer', 'ACDE', 'kubo', 7)).sdp.match(/^a=candidate:/gm), null);
 });
+
+test('heard through noise of 0.2 from one copy: the preamble is found where it is a third of its band', () => {
+  const rate = 48000, data = bytes(92);
+  let heard = 0;
+  for (let k = 0; k < 10; k++) {
+    const clean = beep.encode(data, rate), out = new Float32Array(clean.length + rate * 2);
+    out.set(clean, rate);
+    for (let i = 0; i < out.length; i++) out[i] = 0.25 * out[i] + 0.2 * gauss();
+    if (hear(out, rate, 4096).length) heard++;
+  }
+  assert.ok(heard >= 9, heard + '/10');
+});
+
+test('copies too noisy to read alone are added up and heard (the other device says it again)', () => {
+  const rate = 48000, data = bytes(92), clean = beep.encode(data, rate), gap = Math.round(rate * 1.5);
+  let alone = 0, together = 0;
+  for (let k = 0; k < 6; k++) {
+    const out = new Float32Array((clean.length + gap) * 3 + gap);
+    for (let c = 0; c < 3; c++) out.set(clean, gap + c * (clean.length + gap));
+    for (let i = 0; i < out.length; i++) out[i] = 0.25 * out[i] + 0.25 * gauss();
+    const got = hear(out, rate, 4096);
+    if (got.length) { together++; assert.deepEqual(got[0], Array.from(data)); }
+    if (hear(out.subarray(0, gap + clean.length + gap), rate, 4096).length) alone++;
+  }
+  assert.ok(together >= 4, 'three copies: ' + together + '/6');
+  assert.ok(together > alone, 'more than one copy alone: ' + alone + '/6');
+});
+
+test('two different frames of one length are never added up into a wrong one', () => {
+  const rate = 48000, a = bytes(92), b = bytes(92), gap = Math.round(rate * 1.5);
+  const ea = beep.encode(a, rate), eb = beep.encode(b, rate);
+  for (let k = 0; k < 6; k++) {
+    const out = new Float32Array(ea.length + eb.length + ea.length + 4 * gap);
+    out.set(ea, gap); out.set(eb, 2 * gap + ea.length); out.set(ea, 3 * gap + ea.length + eb.length);
+    for (let i = 0; i < out.length; i++) out[i] = 0.25 * out[i] + 0.24 * gauss();
+    for (const got of hear(out, rate, 4096)) assert.ok([Array.from(a), Array.from(b)].some((x) => JSON.stringify(x) === JSON.stringify(got)), 'a wrong frame');
+  }
+});
+
+test('noise and other sounds for minutes give no frame, however low the bar for a preamble', () => {
+  const rate = 16000, got = [];
+  const l = beep.Listener(rate, (d) => got.push(d));
+  let ph = 0;
+  for (let i = 0; i < (rate * 120) / 4096; i++) {
+    const chunk = new Float32Array(4096);
+    for (let j = 0; j < chunk.length; j++) {
+      // noise, and a chord that slides through the data bands like music or a whistle
+      const f = 2000 + 1500 * Math.sin((i * 4096 + j) / rate);
+      ph += 2 * Math.PI * f / rate;
+      chunk[j] = 0.2 * gauss() + 0.3 * Math.sin(ph) + 0.2 * Math.sin(ph * 1.5);
+    }
+    l.push(chunk);
+  }
+  assert.equal(got.length, 0);
+});
