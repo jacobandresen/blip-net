@@ -11,8 +11,8 @@
  * Measured against ggwave 0.4.0 on one channel (90 bytes, equal power, white noise, 48 kHz): ours 3.1 s on air and
  * 20/20 heard at noise 0.15; ggwave's normal and fast protocols 8.9 s and 6.2 s, and 1/10 and 3/10 heard there.
  *
- * Under the data runs a speaker glitch: the stuttering buzz a phone makes near a speaker (bursts of a 217 Hz pulse,
- * harmonics up to 1302 Hz), kept under 1.5 kHz so the data bands never hear it.
+ * Every frame opens with the blip-beep signature (sound('pair')): a rising blip and a held beep below the data, the
+ * sound people know as two devices pairing. sound('linked') and sound('leave') are the same notes for a page to play.
  *
  * window.BlipBeep; the tests load it in node (test/beep.test.mjs). */
 (function (root) {
@@ -129,56 +129,61 @@ function frameBytes(data) {
   body.set(data); body[data.length] = c >> 8; body[data.length + 1] = c & 255;
   return rsEncode(body, PARITY);
 }
-// The glitch under a frame: a buzz gated in uneven bursts, and short sputters, all below 1.5 kHz; `data`, when given,
-// stutters with the buzz.
-// Seeded by the data, so a frame always sounds the same.
-// STUTTER: the data tones too dip at 217 Hz under each buzz burst, so the whole beep crackles. Measured (90 bytes,
-// 20 frames per level): the decoder's edge moves from noise 0.65 to 0.62; at 0.45 deep, to 0.58.
-var BUZZ = 217, HARMONICS = 6, GLITCH = 0.16, STUTTER = 0.3;
-function glitch(out, rate, seed, data) {
-  var r = seed >>> 0 || 1;
-  var rnd = function () { r ^= r << 13; r >>>= 0; r ^= r >>> 17; r ^= r << 5; r >>>= 0; return r / 4294967296; };
-  var ramp = Math.round(rate * 0.003);   // 3 ms edges: the gate's own spread stays far below the data
-  var t = 0;
-  while (t < out.length) {
-    var on = Math.round(rate * (0.012 + 0.05 * rnd())), off = Math.round(rate * (0.008 + 0.07 * rnd()));
-    var sputter = rnd() < 0.3, f = sputter ? 300 + 900 * rnd() : BUZZ, loud = GLITCH * (0.5 + 0.5 * rnd());
-    for (var i = 0; i < on && t + i < out.length; i++) {
-      var env = i < ramp ? 0.5 - 0.5 * Math.cos(Math.PI * i / ramp) : i > on - ramp ? 0.5 - 0.5 * Math.cos(Math.PI * (on - i) / ramp) : 1;
-      var ph = 2 * Math.PI * f * (t + i) / rate, s = 0;
-      if (sputter) s = Math.sin(ph);
-      else for (var h = 1; h <= HARMONICS; h++) s += Math.sin(h * ph) / h;   // a band-limited pulse
-      out[t + i] += loud * env * s;
-      if (data && !sputter) data[t + i] *= 1 - STUTTER * env * (0.5 + 0.5 * Math.cos(2 * Math.PI * BUZZ * (t + i) / rate));
+// The blip-beep signature: a quick rising blip and a clear held beep, pure tones with soft edges, all below 1.5 kHz so
+// the listener never takes it for data. It opens every frame, and a page plays it for what happens next (sound(kind)):
+// one sound for pairing, in one place.
+var MOTIFS = {
+  // [start s, length s, from Hz, to Hz, loudness]
+  pair: [[0, 0.06, 520, 1040, 0.45], [0.085, 0.18, 1040, 1040, 0.5]],
+  // the signature, then the beep an octave up: linked
+  linked: [[0, 0.06, 520, 1040, 0.45], [0.085, 0.14, 1040, 1040, 0.5], [0.24, 0.26, 2080, 2080, 0.4]],
+  // the signature falling: the beep, then a dropping blip
+  leave: [[0, 0.16, 1040, 1040, 0.45], [0.185, 0.09, 1040, 520, 0.4]]
+};
+var SIGNATURE = 0.3;   // seconds before a frame's data: the signature and a breath
+function sound(kind, rate) {
+  var notes = MOTIFS[kind] || MOTIFS.pair, end = 0;
+  notes.forEach(function (n) { end = Math.max(end, n[0] + n[1]); });
+  var out = new Float32Array(Math.ceil(rate * end)), edge = Math.round(rate * 0.012);
+  notes.forEach(function (n) {
+    var from = Math.round(rate * n[0]), len = Math.round(rate * n[1]), ph = 0;
+    for (var t = 0; t < len && from + t < out.length; t++) {
+      var f = n[2] + (n[3] - n[2]) * Math.sin(Math.PI / 2 * t / len);   // eases into its pitch
+      ph += 2 * Math.PI * f / rate;
+      var env = t < edge ? 0.5 - 0.5 * Math.cos(Math.PI * t / edge) : t > len - edge ? 0.5 - 0.5 * Math.cos(Math.PI * (len - t) / edge) : 1;
+      out[from + t] += n[4] * env * Math.sin(ph);
     }
-    t += on + off;
-  }
+  });
+  return out;
 }
-// `data` as sound: Float32 samples at `rate`, with a symbol of quiet either side, and the glitch under it.
+// The data tones: 8 ms raised-cosine edges, and the higher bands a little softer, so the beep is less shrill. Measured
+// against the old 4 ms edges with the 217 Hz crackle under the data (90 bytes, 20 frames, noise relative to the peak):
+// heard 20/20 at 0.8 where the old beep was heard 9/20; the edge moved from about 0.8 to 0.95.
+var EDGE = 0.008, TONE_GAIN = [0.13, 0.126, 0.122, 0.118, 0.114, 0.11];
+// `data` as sound: Float32 samples at `rate`: the signature, then the frame with a symbol of quiet either side.
 function encode(data, rate) {
   var word = frameBytes(data), L = word.length;
   var symbols = PREAMBLE.concat(nibbles([L, L ^ 255, L]), nibbles(word));
-  var S = rate * 0.064, ramp = Math.round(rate * 0.004);
-  var out = new Float32Array(Math.ceil(S * (symbols.length + 2)));
+  var S = rate * 0.064, ramp = Math.round(rate * EDGE), lead = Math.round(rate * SIGNATURE);
+  var out = new Float32Array(lead + Math.ceil(S * (symbols.length + 2)));
+  out.set(sound('pair', rate));
   symbols.forEach(function (nibs, k) {
-    var from = Math.round(S * (k + 1)), to = Math.round(S * (k + 2)), n = to - from;
+    var from = lead + Math.round(S * (k + 1)), to = lead + Math.round(S * (k + 2)), n = to - from;
     nibs.forEach(function (nib, tone) {
       var w = 2 * Math.PI * frequency(tone, nib) / rate;
       for (var t = 0; t < n; t++) {
         var env = t < ramp ? 0.5 - 0.5 * Math.cos(Math.PI * t / ramp) : t > n - ramp ? 0.5 - 0.5 * Math.cos(Math.PI * (n - t) / ramp) : 1;
-        out[from + t] += 0.12 * env * Math.sin(w * t);
+        out[from + t] += TONE_GAIN[tone] * env * Math.sin(w * t);
       }
     });
   });
-  var bed = new Float32Array(out.length);
-  glitch(bed, rate, crc16(word) * 65599 + L, out);
-  for (var j = 0; j < out.length; j++) out[j] += bed[j];
   var peak = 0;
   for (var i = 0; i < out.length; i++) peak = Math.max(peak, Math.abs(out[i]));
   if (peak > 0.98) for (i = 0; i < out.length; i++) out[i] *= 0.98 / peak;
   return out;
 }
-function seconds(bytes) { return 0.064 * (LEAD + Math.ceil((bytes + 2 + PARITY) / 3) + 2); }
+
+function seconds(bytes) { return SIGNATURE + 0.064 * (LEAD + Math.ceil((bytes + 2 + PARITY) / 3) + 2); }
 
 /** Hears frames in a stream of samples at `rate`: push() the samples as they come; onFrame(bytes) for each frame whose
  * CRC holds after mending. */
@@ -393,7 +398,7 @@ function expand(bytes) {
 root.BlipBeep = {
   rsEncode: rsEncode, rsDecode: rsDecode, crc16: crc16, encode: encode, seconds: seconds, Listener: Listener,
   frameBytes: frameBytes, compact: compact, expand: expand, PARITY: PARITY, MAX_DATA: MAX_DATA, VERSION: VERSION,
-  BASE: BASE, BUZZ: BUZZ, HARMONICS: HARMONICS, glitch: glitch
+  BASE: BASE, sound: sound, MOTIFS: MOTIFS, SIGNATURE: SIGNATURE
 };
 }(typeof window !== 'undefined' ? window : globalThis));
 
@@ -493,7 +498,16 @@ function BeepSignal(seat, game, code, onCode, onOther) {
   var host = seat === 1, beep = root.BlipBeep, deliver = null, early = [];
   var ctx = null, stream = null, node = null, source = null, listener = null, analyser = null, closed = false;
   var mine = null, mineRe = 0, timer = null, answerTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
-  var yielded = false, otherHostAt = 0, tooLong = false;
+  var yielded = false, otherHostAt = 0, tooLong = false, session = null;
+  // iOS: while pairing, the audio session plays and records, so the silent switch does not mute the beep; then back.
+  function audioSession(on) {
+    var s = root.navigator && navigator.audioSession;
+    if (!s) return;
+    try {
+      if (on && session === null) { session = s.type; s.type = 'play-and-record'; }
+      else if (!on && session !== null) { s.type = session; session = null; }
+    } catch (e) {}
+  }
   function tell(s) { if (s !== state) { state = s; onState(s); } }
   function scope() {
     if (!analyser && ctx) { analyser = ctx.createAnalyser(); analyser.fftSize = 1024; }
@@ -591,6 +605,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     if (source) source.disconnect();
     if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
     node = source = stream = listener = null;
+    audioSession(false);
   }
   // Sound stopped by the system (a call, another app): resumed if it may be; if not, a tap starts it again.
   function watch() {
@@ -612,18 +627,24 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     if (!ctx) { ctx = new AC(); watch(); }
     if (ctx.resume) ctx.resume().catch(function () {});
     tell('checking');
-    wifiCheck().then(function (addresses) {
+    audioSession(true);
+    // The microphone first: Safari names this device's addresses only to a page that may use it, so the Wi-Fi check
+    // before it would find none on Wi-Fi.
+    (stream ? Promise.resolve() : listen()).then(function () {
       if (closed) return Promise.reject(null);
-      if (!addresses) { tell('nonet'); return Promise.reject(null); }
-      if (tooLong) { tell('toolong'); return Promise.reject(null); }
+      return wifiCheck();
+    }, function () {
+      if (!closed) { quiet(); tell('nomic'); }
+      return Promise.reject(null);
+    }).then(function (addresses) {
+      if (closed) return;
+      if (!addresses) { quiet(); return tell('nonet'); }
+      if (tooLong) { quiet(); return tell('toolong'); }
       since = Date.now();
       tell(host ? 'beeping' : 'listening');
-      return stream ? null : listen();
-    }).then(function () {
-      if (closed) return;
       if (pending) { var p = pending; pending = null; heard(p); }
       if (host) offerLoop();
-    }, function (e) { if (e && !closed) tell('nomic'); });
+    }, function () {});
   }
   return {
     get state() { return state; },
@@ -1059,6 +1080,6 @@ var follow = {
   }
 };
 
-root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.1.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
+root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.2.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
   wifiCheck: wifiCheck, BeepSignal: BeepSignal, Match: Match, plug: plug, ENDS: ENDS, T: T };
 }());

@@ -103,7 +103,8 @@ const OFFER = [
 
 test('an offer packs small and comes back with all that ICE and DTLS need', () => {
   const packed = beep.compact(OFFER, 'offer', 'ACDE', 'kubo', 4242);
-  assert.ok(packed.length <= 122 && beep.seconds(packed.length) < 4, `three candidates: ${packed.length} bytes`);
+  // The signature adds 0.3 s before the data.
+  assert.ok(packed.length <= 122 && beep.seconds(packed.length) < 4.3, `three candidates: ${packed.length} bytes`);
   const one = beep.compact(OFFER.replace(/^a=candidate:(1112|777) .+\r\n/gm, ''), 'offer', 'ACDE', 'kubo', 4242);
   assert.ok(one.length < 85, `one IPv4 candidate: ${one.length} bytes`);
   const back = beep.expand(packed);
@@ -144,7 +145,7 @@ test('a compact description that is cut, padded or wrong anywhere is refused', (
   for (let round = 0; round < 2000; round++) beep.expand(bytes(Math.floor(rnd() * 120)));   // never throws
 });
 
-// ---- The glitch under the data ----
+// ---- The signature ----
 
 function goertzel(sound, f, rate) {
   const c = 2 * Math.cos(2 * Math.PI * f / rate);
@@ -153,15 +154,46 @@ function goertzel(sound, f, rate) {
   return (s1 * s1 + s2 * s2 - c * s1 * s2) / (sound.length * sound.length);
 }
 
-test('the glitch buzzes below the data: the data bands hear nothing of it', () => {
-  const rate = 48000, empty = new Float32Array(rate * 3);
-  beep.glitch(empty, rate, 12345);
-  const buzz = goertzel(empty, beep.BUZZ, rate) + goertzel(empty, 3 * beep.BUZZ, rate);
-  assert.ok(buzz > 1e-5, 'the glitch is there to hear: ' + buzz);
+test('every frame opens with the blip-beep signature, below the data: the data bands hear nothing of it', () => {
+  const rate = 48000, sig = beep.sound('pair', rate), frame = beep.encode(bytes(90), rate);
+  assert.deepEqual(Array.from(frame.subarray(0, sig.length)), Array.from(sig), 'the same notes open every frame');
+  const loud = goertzel(sig, 1040, rate);
+  assert.ok(loud > 1e-3, 'the beep is there to hear: ' + loud);
   let band = 0;
-  for (let b = 0; b < 96; b++) band = Math.max(band, goertzel(empty, beep.BASE + 46.875 * b, rate));
-  assert.ok(band < buzz * 1e-4, `data bands ${band} vs buzz ${buzz}: 40 dB down at least`);
-  assert.deepEqual(hear(pad(empty, 0, rate), rate), [], 'the glitch alone is never a frame');
+  for (let b = 0; b < 96; b++) band = Math.max(band, goertzel(sig, beep.BASE + 46.875 * b, rate));
+  assert.ok(band < loud * 1e-4, `data bands ${band} vs the beep ${loud}: 40 dB down at least`);
+  for (const kind of ['pair', 'linked', 'leave']) {
+    assert.deepEqual(hear(pad(beep.sound(kind, rate), rate, rate), rate), [], kind + ' alone is never a frame');
+  }
+});
+
+test('the card plays the same notes: Linked! is the signature then the beep an octave up; leaving is it falling', () => {
+  const m = beep.MOTIFS;
+  const pitches = (notes) => JSON.stringify(notes.map((n) => [n[2], n[3]]));
+  assert.equal(pitches(m.linked.slice(0, 2)), pitches(m.pair), 'same pitches as the signature');
+  assert.equal(m.linked[2][2], 2 * m.pair[1][2], 'an octave up');
+  assert.equal(pitches(m.leave), '[[1040,1040],[1040,520]]');
+  for (const kind of Object.keys(m)) {
+    const s = beep.sound(kind, 44100);
+    let peak = 0;
+    for (const x of s) peak = Math.max(peak, Math.abs(x));
+    assert.ok(peak > 0.3 && peak < 0.6, kind + ' peak ' + peak);
+    assert.ok(s.length / 44100 < 0.6, kind + ' is short');
+    // Soft edges: no click at either end.
+    assert.ok(Math.abs(s[0]) < 0.01 && Math.abs(s[s.length - 1]) < 0.02, kind + ' edges');
+  }
+  assert.deepEqual(Array.from(beep.sound('nope', 8000)), Array.from(beep.sound('pair', 8000)), 'an unknown kind is the signature');
+});
+
+test('heard 20 times in 20 through noise of 0.15 (the beep without the old crackle: no margin lost)', () => {
+  const rate = 48000;
+  let heard = 0;
+  for (let k = 0; k < 20; k++) {
+    const data = bytes(90), s = pad(beep.encode(data, rate), 4000, 4000);
+    const noisy = s.map((x) => x + 0.15 * gauss());
+    if (JSON.stringify(hear(noisy, rate)) === JSON.stringify([Array.from(data)])) heard++;
+  }
+  assert.equal(heard, 20);
 });
 
 test('a beep is loud but never clips, and the same data always sounds the same', () => {

@@ -94,7 +94,16 @@ function BeepSignal(seat, game, code, onCode, onOther) {
   var host = seat === 1, beep = root.BlipBeep, deliver = null, early = [];
   var ctx = null, stream = null, node = null, source = null, listener = null, analyser = null, closed = false;
   var mine = null, mineRe = 0, timer = null, answerTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
-  var yielded = false, otherHostAt = 0, tooLong = false;
+  var yielded = false, otherHostAt = 0, tooLong = false, session = null;
+  // iOS: while pairing, the audio session plays and records, so the silent switch does not mute the beep; then back.
+  function audioSession(on) {
+    var s = root.navigator && navigator.audioSession;
+    if (!s) return;
+    try {
+      if (on && session === null) { session = s.type; s.type = 'play-and-record'; }
+      else if (!on && session !== null) { s.type = session; session = null; }
+    } catch (e) {}
+  }
   function tell(s) { if (s !== state) { state = s; onState(s); } }
   function scope() {
     if (!analyser && ctx) { analyser = ctx.createAnalyser(); analyser.fftSize = 1024; }
@@ -192,6 +201,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     if (source) source.disconnect();
     if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
     node = source = stream = listener = null;
+    audioSession(false);
   }
   // Sound stopped by the system (a call, another app): resumed if it may be; if not, a tap starts it again.
   function watch() {
@@ -213,18 +223,24 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     if (!ctx) { ctx = new AC(); watch(); }
     if (ctx.resume) ctx.resume().catch(function () {});
     tell('checking');
-    wifiCheck().then(function (addresses) {
+    audioSession(true);
+    // The microphone first: Safari names this device's addresses only to a page that may use it, so the Wi-Fi check
+    // before it would find none on Wi-Fi.
+    (stream ? Promise.resolve() : listen()).then(function () {
       if (closed) return Promise.reject(null);
-      if (!addresses) { tell('nonet'); return Promise.reject(null); }
-      if (tooLong) { tell('toolong'); return Promise.reject(null); }
+      return wifiCheck();
+    }, function () {
+      if (!closed) { quiet(); tell('nomic'); }
+      return Promise.reject(null);
+    }).then(function (addresses) {
+      if (closed) return;
+      if (!addresses) { quiet(); return tell('nonet'); }
+      if (tooLong) { quiet(); return tell('toolong'); }
       since = Date.now();
       tell(host ? 'beeping' : 'listening');
-      return stream ? null : listen();
-    }).then(function () {
-      if (closed) return;
       if (pending) { var p = pending; pending = null; heard(p); }
       if (host) offerLoop();
-    }, function (e) { if (e && !closed) tell('nomic'); });
+    }, function () {});
   }
   return {
     get state() { return state; },
@@ -660,6 +676,6 @@ var follow = {
   }
 };
 
-root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.1.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
+root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.2.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
   wifiCheck: wifiCheck, BeepSignal: BeepSignal, Match: Match, plug: plug, ENDS: ENDS, T: T };
 }());

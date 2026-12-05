@@ -46,12 +46,12 @@ test('a browser with no WebRTC cannot pair: it says there is no network to pair 
   assert.equal(await old.evaluate(() => window.BlipNet.wifiCheck()), 0);
 });
 
-test('a device with no Wi-Fi says so before it beeps, asks for no microphone, and pairs once it has one', async (t) => {
+test('a device with no Wi-Fi says so before it beeps, lets go of the microphone, and pairs once it has one', async (t) => {
   const r = await room(t);
   const guest = await r.open('seat=2', { init: offline });
   await begin(guest);
   await soundIs(guest, 'nonet');
-  assert.equal(await guest.evaluate(() => window.__micAsks), 0);
+  assert.equal(await guest.evaluate(() => window.__micOn()), false, 'the microphone is off again');
   await guest.evaluate(() => { window.__offline = false; });
   await begin(guest);
   await soundIs(guest, 'listening');
@@ -127,10 +127,57 @@ test('closing a signal or a match twice is harmless, and a closed one beeps no m
   await soundIs(host, 'beeping');
   await host.evaluate(() => { window.__match.close(); window.__match.close(); window.__signal.close(); window.__signal.close(); });
   assert.equal(await status(host), 'left');
+  await host.waitForTimeout(1500);   // the air takes in what was played before the close
   const beeps = r.air.log.length;
   await host.waitForTimeout(5000);
   assert.equal(r.air.log.length, beeps);
   assert.equal(await host.evaluate(() => window.__micOn()), false);
   await begin(host);
   assert.equal(await host.evaluate(() => window.__micOn()), false, 'closed stays closed');
+});
+
+test('iOS: addresses hidden until the page may use the microphone; the microphone comes first, so the Wi-Fi check passes', async (t) => {
+  const r = await room(t);
+  // Safari names no host address to a page that has not been given the microphone.
+  const ios = () => { window.blipNetMangle = (sdp) => (window.__micAsks ? sdp : sdp.replace(/^a=candidate:.*\r?\n/gm, '')); };
+  const guest = await r.open('seat=2', { init: ios }), host = await r.open('seat=1&code=WXYA', { init: ios });
+  await begin(guest, host);
+  await Promise.all([statusIs(host, 'playing'), statusIs(guest, 'playing')]);
+  for (const p of [host, guest]) assert.ok(!(await p.evaluate(() => window.__sounds)).includes('nonet'), 'never "no Wi-Fi" on Wi-Fi');
+});
+
+test('iOS: the audio session plays and records while pairing (the silent switch cannot mute the beep), and is put back', async (t) => {
+  const r = await room(t);
+  const session = () => { Object.defineProperty(navigator, 'audioSession', { value: { type: 'auto' }, configurable: true }); };
+  const guest = await r.open('seat=2', { init: session }), host = await r.open('seat=1&code=YACD', { init: session });
+  const type = (p) => p.evaluate(() => navigator.audioSession.type);
+  await begin(guest);
+  await soundIs(guest, 'listening');
+  assert.equal(await type(guest), 'play-and-record');
+  await begin(host);
+  await Promise.all([statusIs(host, 'playing'), statusIs(guest, 'playing')]);
+  await guest.waitForFunction(() => navigator.audioSession.type === 'auto', null, { timeout: 5000 });
+  await host.waitForFunction(() => navigator.audioSession.type === 'auto', null, { timeout: 5000 });
+  // A tap that ends on "no microphone" puts it back too.
+  const deaf = await r.open('seat=2', { init: () => { Object.defineProperty(navigator, 'audioSession', { value: { type: 'ambient' }, configurable: true }); window.__allowMic = false; } });
+  await begin(deaf);
+  await soundIs(deaf, 'nomic');
+  assert.equal(await type(deaf), 'ambient');
+});
+
+test('the blip-beep signature opens every beep the air carries, offers and answers alike', async (t) => {
+  const r = await room(t);
+  const { host } = await pair(r);
+  assert.ok(r.air.log.length >= 2);
+  for (const beep of r.air.log) {
+    const same = await host.evaluate(([b64, rate]) => {
+      const s = atob(b64), u = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+      const pcm = new Float32Array(u.buffer), sig = BlipBeep.sound('pair', rate);
+      let worst = 0;
+      for (let i = 0; i < sig.length; i++) worst = Math.max(worst, Math.abs(pcm[i] - sig[i]));
+      return worst;
+    }, [beep.b64, beep.rate]);
+    assert.ok(same < 1e-3, 'differs by ' + same);
+  }
 });

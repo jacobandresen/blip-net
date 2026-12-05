@@ -1,6 +1,6 @@
 {
   "name": "blip-net",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Two devices, no server: pair by sound (the blip-beep), talk over a direct WebRTC link on the local network, and keep in step with deterministic lockstep. For games, and for anything two devices do together.",
   "type": "module",
   "license": "MIT",
