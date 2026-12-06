@@ -676,6 +676,6 @@ var follow = {
   }
 };
 
-root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.2.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
+root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.3.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
   wifiCheck: wifiCheck, BeepSignal: BeepSignal, Match: Match, plug: plug, ENDS: ENDS, T: T };
 }());

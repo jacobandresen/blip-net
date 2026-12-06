@@ -29,7 +29,8 @@ Every beep opens with the **blip-beep signature**: a quick rising blip and a cle
 band, so people learn it as the sound of two devices pairing. `BlipBeep.sound(kind, rate)` gives the same notes for a
 page to play: `'pair'` (heard it), `'linked'` (the signature, then the beep an octave up) and `'leave'` (it falling).
 On iOS the microphone is asked for before the Wi-Fi check (Safari hides local addresses until then), and the audio
-session plays and records while pairing, so the silent switch does not mute the beep.
+session plays and records while pairing, so the silent switch does not mute the beep. The listener reads each tone
+over three windows and adds up repeated beeps too noisy to read alone, so pairing works in louder rooms.
 
 ## Use
 
