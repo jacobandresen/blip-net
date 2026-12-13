@@ -81,10 +81,11 @@ test('no server anywhere: no broker, STUN, TURN or socket, and no request at all
   assert.match(source, /iceServers: \[\]/);
 });
 
-test('the built file is the two sources, in order', () => {
+test('the built file is the three sources, in order', () => {
   const dist = readFileSync(new URL('../dist/blip-net.js', import.meta.url), 'utf8');
   const beep = readFileSync(new URL('../src/beep.js', import.meta.url), 'utf8');
-  assert.equal(dist, beep + '\n' + source, 'run npm run build');
+  const relay = readFileSync(new URL('../src/relay.js', import.meta.url), 'utf8');
+  assert.equal(dist, beep + '\n' + relay + '\n' + source, 'run npm run build');
 });
 
 test('two devices are told apart from two networks by their addresses', () => {

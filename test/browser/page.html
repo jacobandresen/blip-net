@@ -12,11 +12,18 @@ if (ticket) { seat = ticket.seat; code = ticket.code; game = ticket.to; }
 window.__statuses = []; window.__sounds = []; window.__got = []; window.__tickets = []; window.__others = []; window.__codes = [];
 window.__sending = true;
 var match = null;
-var signal = BlipNet.BeepSignal(seat, game, code, function (c) { __codes.push(c); match.code = c; },
-  function (r, bytes) { __others.push({ game: r.game, code: r.code, bytes: Array.from(bytes) }); });
+var signal = q.get('mode') === 'relay'
+  ? BlipNet.RelaySignal({ seat: seat, game: game, code: code, onCode: function (c) { __codes.push(c); match.code = c; },
+      onOther: function (r) { __others.push(r); } })
+  : BlipNet.BeepSignal(seat, game, code, function (c) { __codes.push(c); match.code = c; },
+      function (r, bytes) { __others.push({ game: r.game, code: r.code, bytes: Array.from(bytes) }); });
 signal.onState = function (s) { __sounds.push(s); };
 var handed = q.get('hand') && sessionStorage.getItem('test-hand');
-if (handed) { signal.hand(Uint8Array.from(JSON.parse(handed))); sessionStorage.removeItem('test-hand'); }
+if (handed) {
+  var h = JSON.parse(handed);
+  signal.hand(q.get('mode') === 'relay' ? h : Uint8Array.from(h));
+  sessionStorage.removeItem('test-hand');
+}
 match = BlipNet.Match({ seat: seat, game: game || 'demo', code: code, build: q.get('build') || 'b1', signal: signal,
   onStatus: function (s, d) { __statuses.push(s); var pc = match && match.debug.pc(); if (pc && pc.remoteDescription) window.__lastRemote = pc.remoteDescription.sdp; },
   onGo: function (t) { __tickets.push(t); BlipNet.follow.save(t); } });
