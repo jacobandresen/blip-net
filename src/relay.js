@@ -490,7 +490,8 @@ function RelaySignal(opts) {
   var deliver = null, early = [], closed = false, quieted = false;
   var conns = [], connGen = 0, readyCount = 0, deadCount = 0;
   var mine = null, pending = null, seen = new Set();
-  var connectTimer = null, repeatTimer = null;
+  var pickedRe = 0, yielded = false;
+  var connectTimer = null, repeatTimer = null, yieldTimer = null;
   var T = times();
 
   // Discover working STUN/TURN servers once for this match.
@@ -523,6 +524,7 @@ function RelaySignal(opts) {
   function clearTimers() {
     clearTimeout(connectTimer); connectTimer = null;
     clearInterval(repeatTimer); repeatTimer = null;
+    clearTimeout(yieldTimer); yieldTimer = null;
   }
 
   function closeConns() {
@@ -551,6 +553,14 @@ function RelaySignal(opts) {
       if (host && mine) broadcast(mine);
       return;
     }
+    if (m.t === 'pick') {
+      if (!host && m.game === game && m.to && m.to !== peerId) {
+        clearTimeout(yieldTimer); yieldTimer = null;
+        yielded = true;
+        give({ t: 'rival', re: m.re });
+      }
+      return;
+    }
     if ((m.t !== 'offer' && m.t !== 'answer') || typeof m.sdp !== 'string' || m.sdp.length > MAX_SDP) return;
     var dedup = m.t + ':' + (m.from || '') + ':' + (m.re || 0) + ':' + (m.game || '');
     if (seen.has(dedup)) return;
@@ -562,17 +572,29 @@ function RelaySignal(opts) {
         if (onOther) onOther({ game: m.game, code: code, sdp: m.sdp, re: m.re, from: m.from });
         return;
       }
-      if (onCode) onCode(code);
-      tell('heard');
-      give({ t: 'offer', sdp: m.sdp, re: m.re, from: m.from, key: (m.from || '') + ':' + (m.re || 0) });
+      var deliverOffer = function () {
+        if (closed || quieted) return;
+        if (onCode) onCode(code);
+        tell('heard');
+        give({ t: 'offer', sdp: m.sdp, re: m.re, from: m.from, key: (m.from || '') + ':' + (m.re || 0) });
+      };
+      if (yielded) {
+        clearTimeout(yieldTimer);
+        yieldTimer = setTimeout(function () { yieldTimer = null; yielded = false; deliverOffer(); }, Math.min(T.giveUp || 1500, 1500));
+      } else {
+        deliverOffer();
+      }
     } else if (host && m.t === 'answer' && m.game === game) {
       if (m.to && m.to !== peerId) return;
+      if (pickedRe === m.re) return;
+      pickedRe = m.re;
+      if (m.from) broadcast({ t: 'pick', to: m.from, re: m.re, game: game || '', code: code, from: peerId });
       tell('heard');
       give({ t: 'answer', sdp: m.sdp, re: m.re, from: m.from });
     } else if (!host && m.t === 'answer' && m.game === game && (!m.to || m.to !== peerId)) {
-      // Another guest answered before we did: yield so we don't race the host. Once our own answer is out,
-      // stay put so the host's first-arriving answer never gets abandoned mid-handshake.
-      if (!mine || mine.t !== 'answer' || mine.re !== m.re) {
+      if (yieldTimer) { clearTimeout(yieldTimer); yieldTimer = null; }
+      else if (!mine || mine.t !== 'answer' || mine.re !== m.re) {
+        yielded = true;
         give({ t: 'rival', re: m.re });
       }
     }
@@ -658,6 +680,7 @@ function RelaySignal(opts) {
       if (closed) return;
       seen.clear();
       mine = null;
+      pickedRe = 0;
       connect();
     },
     close: function () {

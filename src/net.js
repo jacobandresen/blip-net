@@ -100,7 +100,7 @@ var HANDOFF = 'blip-beep-heard';
 function BeepSignal(seat, game, code, onCode, onOther) {
   var host = seat === 1, beep = root.BlipBeep, deliver = null, early = [];
   var ctx = null, stream = null, node = null, source = null, listener = null, analyser = null, closed = false;
-  var mine = null, mineRe = 0, timer = null, answerTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
+  var mine = null, mineRe = 0, timer = null, answerTimer = null, yieldTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
   var yielded = false, otherHostAt = 0, tooLong = false, session = null;
   // iOS: while pairing, the audio session plays and records, so the silent switch does not mute the beep; then back.
   function audioSession(on) {
@@ -172,15 +172,23 @@ function BeepSignal(seat, game, code, onCode, onOther) {
       tell('heard');
       give({ t: 'answer', sdp: r.sdp, re: r.re });
     } else if (!host && r.kind === 'offer' && (!code || r.code === code)) {
-      if (!code) { code = r.code; if (onCode) onCode(code); }
-      tell('heard');
-      give({ t: 'offer', sdp: r.sdp, re: r.re, key: Array.from(bytes).join() });
+      var deliverOffer = function () {
+        if (closed) return;
+        if (!code) { code = r.code; if (onCode) onCode(code); }
+        tell('heard');
+        give({ t: 'offer', sdp: r.sdp, re: r.re, key: Array.from(bytes).join() });
+      };
+      if (yielded) {
+        clearTimeout(yieldTimer);
+        var waitMs = T.gather + T.answerAfter + beep.seconds(bytes.length) * 1000 + 1500;
+        yieldTimer = setTimeout(function () { yieldTimer = null; yielded = false; deliverOffer(); }, waitMs);
+      } else {
+        deliverOffer();
+      }
     } else if (!host && r.kind === 'answer' && code && r.code === code) {
-      // Another device answered this table's offer before ours went: ours stays unsaid.
-      if (answerTimer) { clearTimeout(answerTimer); answerTimer = null; give({ t: 'rival', re: r.re }); }
-      // Both answers went out: both guests would knock at the host with the offer's keys and spoil each other's link.
-      // Each heard the other's, so both settle it the same way: the smaller answer stays, the other yields, and answers
-      // the next offer late enough to hear the winner's first.
+      // Another device answered this table's offer: stay off the air (and off the host's UDP port) while it links.
+      if (yieldTimer) { clearTimeout(yieldTimer); yieldTimer = null; }
+      else if (answerTimer) { clearTimeout(answerTimer); answerTimer = null; yielded = true; give({ t: 'rival', re: r.re }); }
       else if (mine && r.re === mineRe && smaller(bytes, mine)) { yielded = true; give({ t: 'rival', re: r.re }); }
     }
   }
@@ -203,7 +211,8 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     });
   }
   function quiet() {
-    clearTimeout(timer); clearTimeout(answerTimer);
+    clearTimeout(timer); clearTimeout(answerTimer); clearTimeout(yieldTimer);
+    yieldTimer = null;
     if (node) { node.onaudioprocess = null; node.disconnect(); }
     if (source) source.disconnect();
     if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
@@ -279,8 +288,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
       mine = bytes; mineRe = msg.re;
       if (!host) {
         clearTimeout(answerTimer);
-        var after = Math.random() * T.answerAfter + (yielded ? T.gather + T.answerAfter + beep.seconds(bytes.length) * 1000 + 1500 : 0);
-        yielded = false;
+        var after = Math.random() * T.answerAfter;
         answerTimer = setTimeout(function () { answerTimer = null; if (!closed) play(bytes); }, after);
         return;
       }

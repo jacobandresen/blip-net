@@ -606,4 +606,31 @@ test('Hardened edge cases: sync WS throw -> immediate offline, dropped answer re
       assert.ok(g.debug.pc() && !g.debug.pc().closed, 'connected RTCPeerConnection was NOT torn down by late rival');
     } finally { g.close(); }
   }
+
+  // F. Host pick message immediately yields the losing guest (even after it sent an answer) and holds off its next offer.
+  {
+    const w = createWorld({ times: { giveUp: 120 } });
+    const relays = [{ kind: 'ws', url: 'ws://r1' }];
+    const hs = w.net.RelaySignal({ seat: 1, app: 'rally', code: 'FHJK', relays, iceServers: [], probe: false });
+    const g1s = w.net.RelaySignal({ seat: 2, app: 'rally', code: 'FHJK', relays, iceServers: [], probe: false });
+    const g2s = w.net.RelaySignal({ seat: 2, app: 'rally', code: 'FHJK', relays, iceServers: [], probe: false });
+    const g1Msgs = [], g2Msgs = [];
+    hs.start(() => {});
+    g1s.start((m) => g1Msgs.push(m));
+    g2s.start((m) => g2Msgs.push(m));
+    try {
+      await waitUntil(() => hs.relays === 1 && g1s.relays === 1 && g2s.relays === 1);
+      hs.send({ t: 'offer', sdp: 'v=0', re: 11 });
+      await waitUntil(() => g1Msgs.some((m) => m.t === 'offer') && g2Msgs.some((m) => m.t === 'offer'));
+      g1s.send({ t: 'answer', sdp: 'v=0', re: 11 });
+      g2s.send({ t: 'answer', sdp: 'v=0', re: 11 });
+      // Host picks g1 -> g2 receives rival via host's pick broadcast!
+      await waitUntil(() => g2Msgs.some((m) => m.t === 'rival' && m.re === 11), 1000, 'g2 yielded on pick');
+      assert.equal(g1Msgs.some((m) => m.t === 'rival'), false, 'picked winner g1 never yields');
+      // If host redials offer #12, g1 receives it immediately while yielded g2 holds off!
+      hs.send({ t: 'offer', sdp: 'v=0', re: 12 });
+      await waitUntil(() => g1Msgs.some((m) => m.t === 'offer' && m.re === 12), 1000, 'winner gets offer #12 immediately');
+      assert.equal(g2Msgs.some((m) => m.t === 'offer' && m.re === 12), false, 'yielded loser holds off offer #12');
+    } finally { hs.close(); g1s.close(); g2s.close(); }
+  }
 });
