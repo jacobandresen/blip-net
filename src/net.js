@@ -54,7 +54,14 @@ var T = Object.assign({
   unheard: 40000,     // a guest whose answer brings no link and no offer again for this long says so (two beep cycles)
   answerAfter: 2500,  // a guest answers within this, at random: two listeners rarely answer over each other
   hint: 20000,        // a listener that has heard nothing this long is told what the other device should do
-  reach: 7000         // the handshake's own checks unanswered this long: the network keeps the devices apart
+  reach: 7000,        // the handshake's own checks unanswered this long: the network keeps the devices apart
+  probe: 2500,        // longest wait when probing public STUN/TURN servers
+  gatherRelay: 5000,  // longest wait for ICE candidates when STUN/TURN servers are used
+  reachRelay: 12000,  // reachability check delay when using public ICE servers
+  relayConnect: 8000, // longest wait for at least one public signaling relay to open
+  relayRepeat: 4000,  // interval to re-announce an offer or knock while waiting on relays
+  relayFor: 300000,   // a lobby room waits this long before going idle
+  relayTries: 2       // failed relay WebRTC attempts before clearly naming a blocked link
 }, root.blipNetTimes || {});
 
 // ---- The Wi-Fi check ----
@@ -93,7 +100,7 @@ var HANDOFF = 'blip-beep-heard';
 function BeepSignal(seat, game, code, onCode, onOther) {
   var host = seat === 1, beep = root.BlipBeep, deliver = null, early = [];
   var ctx = null, stream = null, node = null, source = null, listener = null, analyser = null, closed = false;
-  var mine = null, mineRe = 0, timer = null, answerTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
+  var mine = null, mineRe = 0, timer = null, answerTimer = null, yieldTimer = null, since = 0, state = 'idle', pending = null, onState = function () {};
   var yielded = false, otherHostAt = 0, tooLong = false, session = null;
   // iOS: while pairing, the audio session plays and records, so the silent switch does not mute the beep; then back.
   function audioSession(on) {
@@ -165,15 +172,23 @@ function BeepSignal(seat, game, code, onCode, onOther) {
       tell('heard');
       give({ t: 'answer', sdp: r.sdp, re: r.re });
     } else if (!host && r.kind === 'offer' && (!code || r.code === code)) {
-      if (!code) { code = r.code; if (onCode) onCode(code); }
-      tell('heard');
-      give({ t: 'offer', sdp: r.sdp, re: r.re, key: Array.from(bytes).join() });
+      var deliverOffer = function () {
+        if (closed) return;
+        if (!code) { code = r.code; if (onCode) onCode(code); }
+        tell('heard');
+        give({ t: 'offer', sdp: r.sdp, re: r.re, key: Array.from(bytes).join() });
+      };
+      if (yielded) {
+        clearTimeout(yieldTimer);
+        var waitMs = T.gather + T.answerAfter + beep.seconds(bytes.length) * 1000 + 1500;
+        yieldTimer = setTimeout(function () { yieldTimer = null; yielded = false; deliverOffer(); }, waitMs);
+      } else {
+        deliverOffer();
+      }
     } else if (!host && r.kind === 'answer' && code && r.code === code) {
-      // Another device answered this table's offer before ours went: ours stays unsaid.
-      if (answerTimer) { clearTimeout(answerTimer); answerTimer = null; give({ t: 'rival', re: r.re }); }
-      // Both answers went out: both guests would knock at the host with the offer's keys and spoil each other's link.
-      // Each heard the other's, so both settle it the same way: the smaller answer stays, the other yields, and answers
-      // the next offer late enough to hear the winner's first.
+      // Another device answered this table's offer: stay off the air (and off the host's UDP port) while it links.
+      if (yieldTimer) { clearTimeout(yieldTimer); yieldTimer = null; }
+      else if (answerTimer) { clearTimeout(answerTimer); answerTimer = null; yielded = true; give({ t: 'rival', re: r.re }); }
       else if (mine && r.re === mineRe && smaller(bytes, mine)) { yielded = true; give({ t: 'rival', re: r.re }); }
     }
   }
@@ -196,7 +211,8 @@ function BeepSignal(seat, game, code, onCode, onOther) {
     });
   }
   function quiet() {
-    clearTimeout(timer); clearTimeout(answerTimer);
+    clearTimeout(timer); clearTimeout(answerTimer); clearTimeout(yieldTimer);
+    yieldTimer = null;
     if (node) { node.onaudioprocess = null; node.disconnect(); }
     if (source) source.disconnect();
     if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
@@ -272,8 +288,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
       mine = bytes; mineRe = msg.re;
       if (!host) {
         clearTimeout(answerTimer);
-        var after = Math.random() * T.answerAfter + (yielded ? T.answerAfter + beep.seconds(bytes.length) * 1000 + 1000 : 0);
-        yielded = false;
+        var after = Math.random() * T.answerAfter;
         answerTimer = setTimeout(function () { answerTimer = null; if (!closed) play(bytes); }, after);
         return;
       }
@@ -340,10 +355,12 @@ function apartWhy(mine, theirs) {
  * opts.build: what both must agree on; opts.onStatus(status, detail). */
 function Match(opts) {
   var host = opts.seat === 1, me = randomId(), game = opts.app || opts.game, build = null, code = opts.code, signal = opts.signal;
+  var iceSource = opts.iceServers !== undefined ? opts.iceServers : (signal && signal.iceServers !== undefined ? signal.iceServers : null);
+  var useRelay = iceSource !== null, iceServers = [];
   var pc = null, ctl = null, play = null, everPlayed = false, status = '', ended = false, peerSession = null;
   var inbox = [], heardAt = 0, playedAt = 0, dialAt = 0, mendAt = 0, refused = 0, fails = 0;
   var redialTimer = null, beat = null, greeted = false, moving = null, theirSdp = '', mySdp = '', why = null, probing = false;
-  var offerId = 0, lastOffer = null, lastAnswer = null, lastRe = 0;
+  var offerId = 0, lastOffer = null, lastAnswer = null, lastRe = 0, lastFrom = null;
   var onStatus = opts.onStatus || function () {}, onGo = opts.onGo || function () {};
 
   function set(s, detail) {
@@ -372,16 +389,22 @@ function Match(opts) {
       var alive = pc && pc.connectionState !== 'failed' && pc.connectionState !== 'closed';
       if (msg.key === lastOffer && alive) {
         // The host missed our answer, or we are still making it.
-        if (lastAnswer) { dialAt = Date.now(); signal.send({ t: 'answer', sdp: lastAnswer, re: msg.re }); }
+        if (lastAnswer) {
+          dialAt = Date.now();
+          var resend = { t: 'answer', sdp: lastAnswer, re: msg.re };
+          if (msg.from || lastFrom) resend.to = msg.from || lastFrom;
+          signal.send(resend);
+        }
         return;
       }
       lastOffer = msg.key;
       lastRe = msg.re;
+      lastFrom = msg.from || null;
       lastAnswer = null;
       theirSdp = msg.sdp;
-      answer(msg.sdp, msg.re);
+      answer(msg.sdp, msg.re, msg.from);
     } else if (!host && msg.t === 'rival') {
-      if (linked() || !lastOffer || msg.re !== lastRe) return;
+      if (linked() || (pc && pc.connectionState === 'connected') || !lastOffer || msg.re !== lastRe) return;
       // Another device answered the same offer: we leave the host to it (and stop knocking at its address).
       if (pc) { try { pc.close(); } catch (e) {} }
       pc = ctl = play = null;
@@ -398,8 +421,8 @@ function Match(opts) {
 
   function connection() {
     if (pc) { try { pc.close(); } catch (e) {} }
-    // No server to ask: the devices' own addresses are the way.
-    var c = new RTCPeerConnection({ iceServers: [] });
+    // Beep mode uses host candidates only ({ iceServers: [] }); relay mode uses the discovered STUN/TURN list.
+    var c = new RTCPeerConnection({ iceServers: useRelay ? iceServers : [] });
     pc = c;
     // Negotiated channels open on both sides without another round of signalling. Play is unordered and never
     // resent: a late input is useless, and every packet repeats the last eight anyway.
@@ -431,7 +454,7 @@ function Match(opts) {
   function gathered(c) {
     return new Promise(function (resolve) {
       if (c.iceGatheringState === 'complete') return resolve();
-      var t = setTimeout(resolve, T.gather);
+      var t = setTimeout(resolve, useRelay ? T.gatherRelay : T.gather);
       c.addEventListener('icegatheringstatechange', function () {
         if (c.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
       });
@@ -444,9 +467,14 @@ function Match(opts) {
     c.createOffer().then(function (o) { return c.setLocalDescription(o); })
       .then(function () { return gathered(c); })
       .then(function () { if (pc === c && !ended) { mySdp = mangle(c.localDescription.sdp); signal.send({ t: 'offer', sdp: mySdp, re: id }); } })
-      .catch(function () {});
+      .catch(function () {
+        if (pc === c && !ended) {
+          why = useRelay ? 'webrtc' : 'apart';
+          set('blocked', why);
+        }
+      });
   }
-  function answer(sdp, re) {
+  function answer(sdp, re, from) {
     var c = connection();
     dialAt = Date.now();
     if (!everPlayed) set('connecting');
@@ -457,18 +485,32 @@ function Match(opts) {
       .then(function () {
         if (pc !== c || ended) return;
         lastAnswer = mySdp = mangle(c.localDescription.sdp);
-        signal.send({ t: 'answer', sdp: lastAnswer, re: re });
+        var reply = { t: 'answer', sdp: lastAnswer, re: re };
+        if (from) reply.to = from;
+        signal.send(reply);
       })
-      .catch(function () { if (pc === c) { lastOffer = null; set(everPlayed ? 'redialing' : 'looking'); } });
+      .catch(function () {
+        if (pc !== c || ended) return;
+        lastOffer = null;
+        if (!everPlayed && (useRelay || ++fails >= T.tries)) {
+          why = useRelay ? 'webrtc' : 'apart';
+          return set('blocked', why);
+        }
+        set(everPlayed ? 'redialing' : 'looking');
+      });
   }
-  // A dropped link: the app waits (a lockstep game simply holds its tick), and the devices pair again by sound.
+  // A dropped link: the app waits (a lockstep game simply holds its tick), and the devices pair again.
   function redial() {
     if (ended) return;
     if (pc) { try { pc.close(); } catch (e) {} }
     pc = ctl = play = null;
     greeted = false;
-    // A host whose answered offers keep failing names the network rather than beeping on for ever.
-    if (host && !everPlayed && dialAt && ++fails >= T.tries) return set('blocked');
+    // Repeated failures before a link opens name the trouble promptly rather than looping forever.
+    var maxTries = useRelay ? T.relayTries : T.tries;
+    if (!everPlayed && dialAt && (host || useRelay) && ++fails >= maxTries) {
+      why = useRelay ? 'relay' : apartWhy(mySdp, theirSdp);
+      return set('blocked', why);
+    }
     // Noticing a dead link can take seconds: the time to mend it by beep counts from here.
     if (everPlayed && status !== 'redialing') mendAt = Date.now();
     set(everPlayed ? 'redialing' : host ? 'looking' : 'connecting');
@@ -491,7 +533,7 @@ function Match(opts) {
         sent += r.requestsSent || 0;
         heard += (r.responsesReceived || 0) + (r.requestsReceived || 0);
       });
-      if (sent >= 3 && !heard) { why = apartWhy(mySdp, theirSdp); set('blocked', why); }
+      if (sent >= 3 && !heard) { why = useRelay ? 'relay' : apartWhy(mySdp, theirSdp); set('blocked', why); }
     }, function () { probing = false; });
   }
   // Tests rewrite what a device says about itself (window.blipNetMangle), to play a network that drops it.
@@ -563,13 +605,17 @@ function Match(opts) {
       if (host && waited > T.giveUp) return redial();
       if (!host && waited > T.unheard) return set('unheard');
       if (waited > T.slow && status === 'connecting') set('slow');
-      if (waited > T.reach && !probing) reach();
+      if (waited > (useRelay ? T.reachRelay : T.reach) && !probing) reach();
     }
   }
 
   // Both sides must name the same build (opts.build: a string, or a promise of one): two builds would not play alike.
-  Promise.resolve(opts.build).then(function (id) {
-    build = id;
+  Promise.all([
+    Promise.resolve(opts.build),
+    useRelay ? Promise.resolve(iceSource).then(function (s) { return Array.isArray(s) ? s : []; }, function () { return []; }) : Promise.resolve([])
+  ]).then(function (res) {
+    build = res[0];
+    iceServers = res[1];
     if (ended) return;
     set('looking');
     signal.start(onSignal);
@@ -620,7 +666,7 @@ function Match(opts) {
     busy: function () {
       if (ended) return false;
       var st = signal.state;
-      return everPlayed || status === 'connecting' || status === 'slow' || st === 'beeping' || st === 'listening' || st === 'heard' || st === 'checking';
+      return everPlayed || status === 'connecting' || status === 'slow' || st === 'beeping' || st === 'listening' || st === 'heard' || st === 'checking' || st === 'connecting' || st === 'waiting';
     },
     /** Go on together to `to` (the page's name for a game or a menu): the other page is told and follows, and both
      * get onGo(ticket). Only while linked; returns the ticket, or null. */
@@ -632,9 +678,10 @@ function Match(opts) {
       return moving;
     },
     get moving() { return moving; },
-    /** Why a blocked match could not link: 'apart' (one network that keeps devices apart) or 'networks' (the two are on
-     * different networks); null otherwise. */
+    /** Why a blocked match could not link: 'apart' (one network that keeps devices apart), 'networks' (the two are on
+     * different networks), 'relay' (public STUN/TURN could not connect), or 'webrtc' (browser SDP failure); null otherwise. */
     get why() { return why; },
+    get iceServers() { return iceServers.slice(); },
     end: function () { set('left'); },
     close: function () { set('left'); }
   };
@@ -676,6 +723,9 @@ var follow = {
   }
 };
 
-root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.3.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
-  wifiCheck: wifiCheck, BeepSignal: BeepSignal, Match: Match, plug: plug, ENDS: ENDS, T: T };
+var Relay = root.BlipRelay || {};
+root.BlipNet = { follow: follow, apartWhy: apartWhy, version: '1.4.0', tableCode: tableCode, validCode: validCode, seedFor: seedFor, cryptoRandom: cryptoRandom,
+  wifiCheck: wifiCheck, BeepSignal: BeepSignal, RelaySignal: Relay.RelaySignal, discoverIce: Relay.discoverIce, checkLobby: Relay.checkLobby,
+  PUBLIC_RELAYS: Relay.PUBLIC_RELAYS, PUBLIC_STUN: Relay.PUBLIC_STUN, PUBLIC_TURN: Relay.PUBLIC_TURN,
+  Match: Match, plug: plug, ENDS: ENDS, T: T };
 }());

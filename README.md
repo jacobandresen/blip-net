@@ -7,12 +7,15 @@ internet and nothing in between. For games there is deterministic lockstep too.
 
 - **The blip-beep** (`src/beep.js`, `window.BlipBeep`): a modem in the air. Six tones at once, Reed-Solomon mended,
   about three seconds for a WebRTC offer packed into ~90 bytes. Heard through noise, tinny speakers, echoes and
-  clocks apart.
-- **The link** (`src/net.js`, `window.BlipNet`): the host beeps its offer, the guest beeps its answer, and a WebRTC
-  data channel opens between them on the local network (host candidates only: no STUN, no TURN, no signalling
-  server, no internet). A `Match` carries the app's packets both ways and tells its status: looking, connecting, playing,
-  waiting, redialing (a dropped link is mended by beep), moving, and the ends (left, blocked, unheard, mismatch,
-  busy, desync).
+  clocks apart. Offline and server-free.
+- **Public relay & ICE discovery** (`src/relay.js`, `window.BlipRelay`): opt-in lobby mode for 4-letter room codes
+  (`BlipNet.RelaySignal`, `BlipNet.discoverIce`, `BlipNet.checkLobby`). Probes WebRTC readiness, discovers working public
+  STUN/TURN servers, and pairs over a pool of public WebSocket relays (WebTorrent trackers and MQTT-over-WSS brokers, or
+  custom relays) so devices can connect on client-isolated Wi-Fi or across different networks, with no backend of your own.
+- **The link** (`src/net.js`, `window.BlipNet`): with `BeepSignal`, host candidates only (no STUN, no TURN, no
+  signalling server, no internet); with `RelaySignal`, discovered STUN/TURN servers. A `Match` carries the app's
+  packets both ways and tells its status: looking, connecting, playing, waiting, redialing, moving, and the ends
+  (left, blocked, unheard, mismatch, busy, desync).
 - **Going on together**: `match.go(to)` takes the other device along to the next page (another game, a menu, the next
   step of anything). Both
   leave without a goodbye and meet again there by beep, in the same seats, with a fresh table code.
@@ -34,8 +37,10 @@ over three windows and adds up repeated beeps too noisy to read alone, so pairin
 
 ## Use
 
+### Offline pairing (Blip-Beep)
+
 ```html
-<script src="https://cdn.jsdelivr.net/gh/jacobandresen/blip-net@v1.0.0/dist/blip-net.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/jacobandresen/blip-net@v1.4.0/dist/blip-net.js"></script>
 <script>
   const seat = 1;                                   // 1 the host (beeps first), 2 the guest (listens first)
   const code = seat === 1 ? BlipNet.tableCode(BlipNet.cryptoRandom) : null;
@@ -50,12 +55,27 @@ over three windows and adds up repeated beeps too noisy to read alone, so pairin
 </script>
 ```
 
+### Online lobby (4-letter code over public WebRTC servers)
+
+```html
+<script src="https://cdn.jsdelivr.net/gh/jacobandresen/blip-net@v1.4.0/dist/blip-net.js"></script>
+<script>
+  const check = await BlipNet.checkLobby();         // { ok, relay, stun, turn, reason }
+  if (!check.ok) { /* fall back to BlipNet.BeepSignal */ }
+  const seat = 1;                                   // 1 host, 2 guest (enters host's 4-letter code)
+  const code = seat === 1 ? BlipNet.tableCode(BlipNet.cryptoRandom) : 'ACDE';
+  const signal = BlipNet.RelaySignal({ seat, app: 'myapp', code });
+  const match = BlipNet.Match({ seat, app: 'myapp', code, build: 'v1', signal,
+    onStatus: (s) => console.log(s) });
+</script>
+```
+
 A WebAssembly game (or anything that runs the same steps on both devices) links the crate and lets the page answer its calls:
 `BlipNet.plug(importObject.env, () => match, () => memory)`.
 
 ```toml
 [dependencies]
-blip-net = { git = "https://github.com/jacobandresen/blip-net", tag = "v1.0.0" }
+blip-net = { git = "https://github.com/jacobandresen/blip-net", tag = "v1.4.0" }
 ```
 
 ```rust
@@ -72,19 +92,20 @@ a VPN) is named as such (`blocked`).
 
 Set before the script loads: `window.blipNetTimes` (shorter waits), `window.blipBeepTap(pcm, rate)` (every beep a
 page plays, to carry it to another page's fake microphone), `window.blipNetMangle(sdp)` (rewrite what a device says
-about itself, to play a network that drops it).
+about itself, to play a network that drops it), `window.blipNetRelays` (custom signaling relays), `window.blipNetIceServers`
+(custom STUN/TURN list), and `window.blipNetTurnUrl` (optional JSON endpoint for TURN credentials).
 
 ## Develop
 
 ```sh
 npm install
-npm test               # the modem and the pure parts, in node
-npm run test:browser   # two Chromium pages pair through a simulated air and talk (CHROMIUM=/path/to/chrome)
+npm test               # the modem, relay, ICE discovery, and match matrix, in node
+npm run test:browser   # Chromium browser suites: audio pairing and WebRTC relay lobbies (CHROMIUM=/path/to/chrome)
 npm run test:rust      # the lockstep against loss, reordering, outages and hostile packets
 npm run build          # dist/blip-net.js, the one file a page loads
 ```
 
-A release is a new tag (`v1.0.1`); jsDelivr serves the built file from it.
+A release is a new tag (`v1.4.0`); jsDelivr serves the built file from it.
 
 ## Licence
 
