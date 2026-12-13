@@ -170,3 +170,24 @@ test('build mismatch and match.go() work over RelaySignal in Chromium', async (t
   assert.equal(tkt.to, 'kubo');
   assert.equal(tkt.seat, 2);
 });
+
+test('two guests racing for the same lobby code in Chromium: one wins and exchanges packets cleanly', async (t) => {
+  const relay = await startLocalRelay();
+  t.after(() => relay.close());
+  const r = await room(t, { times: RELAY_TIMES });
+  const init = makeInit(relay.url);
+  const host = await r.open('mode=relay&seat=1&code=PRTW&game=demo', { init });
+  await host.waitForFunction(() => window.__signal.state === 'waiting', null, { timeout: 5000 });
+  const [g1, g2] = await Promise.all([
+    r.open('mode=relay&seat=2&code=PRTW&game=demo', { init }),
+    r.open('mode=relay&seat=2&code=PRTW&game=demo', { init }),
+  ]);
+  await statusIs(host, 'playing', 15000);
+  const states = await Promise.all([g1, g2].map((p) => p.evaluate(() => window.__match.status)));
+  assert.equal(states.filter((s) => s === 'playing').length, 1, `exactly one guest wins: ${JSON.stringify(states)}`);
+  const winner = states[0] === 'playing' ? g1 : g2;
+  await Promise.all([
+    host.waitForFunction(() => window.__got.some((g) => g[0] === 2), null, { timeout: 5000 }),
+    winner.waitForFunction(() => window.__got.some((g) => g[0] === 1), null, { timeout: 5000 }),
+  ]);
+});

@@ -29,10 +29,13 @@ function createWorld(opts = {}) {
     silentIce: !!opts.silentIce,
     failIce: !!opts.failIce,
     dropHostAnswers: !!opts.dropHostAnswers,
+    dropAnswersLeft: opts.dropAnswersLeft || 0,
+    throwSyncWs: !!opts.throwSyncWs,
   };
 
   class WorldWS {
     constructor(url, proto) {
+      if (state.throwSyncWs) throw new Error('CSP blocked WebSocket');
       this.url = url;
       this.proto = proto;
       this.readyState = 0;
@@ -108,6 +111,7 @@ function createWorld(opts = {}) {
         wsRooms.get(k).add(this);
       } else if (m.t === 'msg' && m.room) {
         if (state.dropHostAnswers && m.msg && m.msg.t === 'answer') return;
+        if (state.dropAnswersLeft > 0 && m.msg && m.msg.t === 'answer') { state.dropAnswersLeft--; return; }
         const k = this.url + '|' + m.room;
         for (const peer of wsRooms.get(k) || []) {
           if (peer !== this && peer.readyState === 1) {
@@ -512,5 +516,94 @@ test('Resilience matrix: mid-wait relay failover, offline recovery, transient di
       h.close();
       guests.forEach((g) => g.close());
     }
+  }
+});
+
+// ---- 5. Hardened edge cases: sync WS throw, dropped guest answer retry, asymmetric relays, FIFO dedup, late rival ----
+
+test('Hardened edge cases: sync WS throw -> immediate offline, dropped answer recovers on repeat, asymmetric pools, FIFO dedup, late rival guard', async () => {
+  // A. Synchronous WebSocket constructor throw across all relays transitions immediately to offline (never waits relayConnect).
+  {
+    const w = createWorld({ throwSyncWs: true, times: { relayConnect: 5000 } });
+    const states = [];
+    const sig = w.net.RelaySignal({
+      seat: 1, app: 'rally', code: 'ACDE',
+      relays: [{ kind: 'ws', url: 'ws://r1' }, { kind: 'mqtt', url: 'wss://m1/mqtt' }],
+      iceServers: [], probe: false,
+    });
+    sig.onState = (s) => states.push(s);
+    const t0 = Date.now();
+    sig.start(() => {});
+    assert.equal(sig.state, 'offline', 'immediately offline on sync throw');
+    assert.ok(Date.now() - t0 < 100, 'did not hang for relayConnect timeout');
+    assert.deepEqual(states, ['connecting', 'offline']);
+    sig.close();
+  }
+
+  // B. Flaky relay drops guest's first answer -> guest's repeat timer re-broadcasts answer and pair still connects!
+  {
+    const w = createWorld({ dropAnswersLeft: 1, times: { relayRepeat: 35, giveUp: 500, unheard: 500 } });
+    const relays = [{ kind: 'ws', url: 'ws://r1' }];
+    const h = w.net.Match({ seat: 1, app: 'rally', code: 'DEFH', build: 'v1',
+      signal: w.net.RelaySignal({ seat: 1, app: 'rally', code: 'DEFH', relays, iceServers: [], probe: false }) });
+    const g = w.net.Match({ seat: 2, app: 'rally', code: 'DEFH', build: 'v1',
+      signal: w.net.RelaySignal({ seat: 2, app: 'rally', code: 'DEFH', relays, iceServers: [], probe: false }) });
+    try {
+      await waitUntil(() => h.status === 'playing' && g.status === 'playing', 1500, 'recovered dropped guest answer');
+      assert.equal(w.state.dropAnswersLeft, 0, 'first answer was indeed dropped');
+    } finally { h.close(); g.close(); }
+  }
+
+  // C. Asymmetric relay reachability: host only reaches MQTT while guest reaches WS+MQTT (and WT+MQTT).
+  {
+    const w = createWorld();
+    const h = w.net.Match({ seat: 1, app: 'rally', code: 'KLMN', build: 'v1',
+      signal: w.net.RelaySignal({ seat: 1, app: 'rally', code: 'KLMN',
+        relays: [{ kind: 'ws', url: 'ws://dead' }, { kind: 'mqtt', url: 'wss://m1/mqtt' }], iceServers: [], probe: false }) });
+    const g = w.net.Match({ seat: 2, app: 'rally', code: 'KLMN', build: 'v1',
+      signal: w.net.RelaySignal({ seat: 2, app: 'rally', code: 'KLMN',
+        relays: [{ kind: 'ws', url: 'ws://r1' }, { kind: 'mqtt', url: 'wss://m1/mqtt' }], iceServers: [], probe: false }) });
+    try {
+      await waitUntil(() => h.status === 'playing' && g.status === 'playing', 1500, 'asymmetric MQTT overlap');
+    } finally { h.close(); g.close(); }
+  }
+
+  // D. FIFO dedup ring: flooding >128 distinct offers never causes a recent offer (#149) to be delivered twice!
+  {
+    const w = createWorld();
+    const relays = [{ kind: 'ws', url: 'ws://r1' }];
+    const sender = w.net.RelaySignal({ seat: 1, app: 'rally', code: 'PRTW', relays, iceServers: [], probe: false });
+    const recv = w.net.RelaySignal({ seat: 2, app: 'rally', code: 'PRTW', relays, iceServers: [], probe: false });
+    const got = [];
+    sender.start(() => {});
+    recv.start((m) => got.push(m.re));
+    try {
+      await waitUntil(() => sender.relays === 1 && recv.relays === 1);
+      for (let i = 1; i <= 150; i++) sender.send({ t: 'offer', sdp: 'v=0', re: i });
+      await waitUntil(() => got.length === 150, 1500, '150 unique offers');
+      // Re-sending recent offer #149 must still be deduplicated by the FIFO ring!
+      sender.send({ t: 'offer', sdp: 'v=0', re: 149 });
+      await wait(40);
+      assert.equal(got.length, 150, 'recent offer #149 stayed deduplicated past 128 entries');
+    } finally { sender.close(); recv.close(); }
+  }
+
+  // E. Late rival signal never tears down a guest whose RTCPeerConnection is already connected.
+  {
+    const w = createWorld();
+    let deliver;
+    const fakeSig = {
+      state: 'listening', since: Date.now(), pending: false, iceServers: Promise.resolve([]),
+      set onState(_) {}, start(fn) { deliver = fn; }, send() {}, quiet() {}, wake() {}, close() {},
+    };
+    const g = w.net.Match({ seat: 2, app: 'rally', code: 'XYAC', build: 'v1', signal: fakeSig });
+    try {
+      await waitUntil(() => !!deliver);
+      deliver({ t: 'offer', sdp: 'v=0\r\na=pcid:999\r\n', re: 7, key: 'k7' });
+      await waitUntil(() => !!g.debug.pc());
+      g.debug.pc().connectionState = 'connected';
+      deliver({ t: 'rival', re: 7 });
+      assert.ok(g.debug.pc() && !g.debug.pc().closed, 'connected RTCPeerConnection was NOT torn down by late rival');
+    } finally { g.close(); }
   }
 });

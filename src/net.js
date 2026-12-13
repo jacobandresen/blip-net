@@ -279,7 +279,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
       mine = bytes; mineRe = msg.re;
       if (!host) {
         clearTimeout(answerTimer);
-        var after = Math.random() * T.answerAfter + (yielded ? T.answerAfter + beep.seconds(bytes.length) * 1000 + 1000 : 0);
+        var after = Math.random() * T.answerAfter + (yielded ? T.gather + T.answerAfter + beep.seconds(bytes.length) * 1000 + 1500 : 0);
         yielded = false;
         answerTimer = setTimeout(function () { answerTimer = null; if (!closed) play(bytes); }, after);
         return;
@@ -396,7 +396,7 @@ function Match(opts) {
       theirSdp = msg.sdp;
       answer(msg.sdp, msg.re, msg.from);
     } else if (!host && msg.t === 'rival') {
-      if (linked() || !lastOffer || msg.re !== lastRe) return;
+      if (linked() || (pc && pc.connectionState === 'connected') || !lastOffer || msg.re !== lastRe) return;
       // Another device answered the same offer: we leave the host to it (and stop knocking at its address).
       if (pc) { try { pc.close(); } catch (e) {} }
       pc = ctl = play = null;

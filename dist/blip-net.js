@@ -941,7 +941,7 @@ function RelaySignal(opts) {
   var onCode = opts.onCode || null, onOther = opts.onOther || null;
   var onState = function () {}, state = 'idle', since = 0;
   var deliver = null, early = [], closed = false, quieted = false;
-  var conns = [], readyCount = 0, deadCount = 0;
+  var conns = [], connGen = 0, readyCount = 0, deadCount = 0;
   var mine = null, pending = null, seen = new Set();
   var connectTimer = null, repeatTimer = null;
   var T = times();
@@ -979,6 +979,7 @@ function RelaySignal(opts) {
   }
 
   function closeConns() {
+    connGen++;
     clearTimers();
     var old = conns; conns = [];
     readyCount = 0; deadCount = 0;
@@ -990,7 +991,7 @@ function RelaySignal(opts) {
     repeatTimer = setInterval(function () {
       if (closed || quieted || !readyCount) return;
       if (Date.now() - since > T.relayFor) { closeConns(); return tell('idle'); }
-      if (host && mine) broadcast(mine);
+      if (mine) broadcast(mine);
       else if (!host && state === 'waiting') broadcast({ t: 'knock', code: code, from: peerId });
     }, T.relayRepeat);
   }
@@ -1007,7 +1008,7 @@ function RelaySignal(opts) {
     var dedup = m.t + ':' + (m.from || '') + ':' + (m.re || 0) + ':' + (m.game || '');
     if (seen.has(dedup)) return;
     seen.add(dedup);
-    if (seen.size > 128) seen.clear();
+    if (seen.size > 128) seen.delete(seen.values().next().value);
 
     if (!host && m.t === 'offer') {
       if (game === null || m.game !== game) {
@@ -1038,15 +1039,15 @@ function RelaySignal(opts) {
     if (!specs.length || !root.WebSocket) return tell('offline');
     since = Date.now();
     tell('connecting');
-    var total = specs.length;
+    var total = specs.length, gen = connGen;
     connectTimer = setTimeout(function () {
-      if (!closed && !quieted && !readyCount) { closeConns(); tell('offline'); }
+      if (!closed && !quieted && gen === connGen && !readyCount) { closeConns(); tell('offline'); }
     }, T.relayConnect);
     specs.forEach(function (spec) {
       var conn = null;
       var cb = {
         ready: function () {
-          if (closed || quieted || conns.indexOf(conn) < 0) return;
+          if (closed || quieted || gen !== connGen) return;
           readyCount++;
           clearTimeout(connectTimer); connectTimer = null;
           if (state === 'connecting') tell('waiting');
@@ -1060,7 +1061,7 @@ function RelaySignal(opts) {
         },
         msg: onRelayMsg,
         dead: function () {
-          if (closed || quieted || conns.indexOf(conn) < 0) return;
+          if (closed || quieted || gen !== connGen) return;
           deadCount++;
           var open = 0;
           for (var i = 0; i < conns.length; i++) if (conns[i].ready) open++;
@@ -1071,7 +1072,7 @@ function RelaySignal(opts) {
       if (spec.kind === 'mqtt') conn = openMqttRelay(spec.url, topic, peerId, cb);
       else if (spec.kind === 'wt') conn = openWtRelay(spec.url, topic, peerId, cb);
       else conn = openWsRelay(spec.url, topic, peerId, cb);
-      conns.push(conn);
+      if (gen === connGen) conns.push(conn);
     });
   }
 
@@ -1414,7 +1415,7 @@ function BeepSignal(seat, game, code, onCode, onOther) {
       mine = bytes; mineRe = msg.re;
       if (!host) {
         clearTimeout(answerTimer);
-        var after = Math.random() * T.answerAfter + (yielded ? T.answerAfter + beep.seconds(bytes.length) * 1000 + 1000 : 0);
+        var after = Math.random() * T.answerAfter + (yielded ? T.gather + T.answerAfter + beep.seconds(bytes.length) * 1000 + 1500 : 0);
         yielded = false;
         answerTimer = setTimeout(function () { answerTimer = null; if (!closed) play(bytes); }, after);
         return;
@@ -1531,7 +1532,7 @@ function Match(opts) {
       theirSdp = msg.sdp;
       answer(msg.sdp, msg.re, msg.from);
     } else if (!host && msg.t === 'rival') {
-      if (linked() || !lastOffer || msg.re !== lastRe) return;
+      if (linked() || (pc && pc.connectionState === 'connected') || !lastOffer || msg.re !== lastRe) return;
       // Another device answered the same offer: we leave the host to it (and stop knocking at its address).
       if (pc) { try { pc.close(); } catch (e) {} }
       pc = ctl = play = null;
